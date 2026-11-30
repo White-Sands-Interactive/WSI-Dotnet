@@ -58,6 +58,15 @@ public sealed class StartSessionEnvelope : Envelope
     public string Instructions { get; set; } = "";
 
     public string? Goal { get; set; }
+
+    /// <summary>Keep this character's memory and relationships on the platform. Omitted when off.</summary>
+    public bool? Memory { get; set; }
+
+    /// <summary>How many game actions one turn may play, 1 to 4. Omitted for the platform default of 1.</summary>
+    public int? MaxActions { get; set; }
+
+    /// <summary>False takes the platform's subgoal tools away. Omitted when left on.</summary>
+    public bool? Subgoals { get; set; }
 }
 
 public sealed class SessionStartedEnvelope : Envelope
@@ -65,6 +74,9 @@ public sealed class SessionStartedEnvelope : Envelope
     public override string Type => "session_started";
 
     public string SessionId { get; set; } = "";
+
+    /// <summary>Relationships this character already has, when the session asked for memory.</summary>
+    public List<Relationship>? Relationships { get; set; }
 }
 
 public sealed class StopSessionEnvelope : Envelope
@@ -79,6 +91,20 @@ public sealed class SessionStoppedEnvelope : Envelope
     public override string Type => "session_stopped";
 
     public string SessionId { get; set; } = "";
+
+    /// <summary>Set when the platform ended the session on its own. Absent on the ack for <c>stop_session</c>.</summary>
+    public string? Error { get; set; }
+}
+
+public sealed class ObserveEnvelope : Envelope
+{
+    public override string Type => "observe";
+
+    public string SessionId { get; set; } = "";
+
+    public string Text { get; set; } = "";
+
+    public string? About { get; set; }
 }
 
 public sealed class McpEnvelope : Envelope
@@ -114,6 +140,8 @@ public sealed class TurnResultEnvelope : Envelope
 
     public bool ConnectionLost { get; set; }
 
+    public List<StepRecord>? Steps { get; set; }
+
     public TurnReport ToReport() => new()
     {
         Ok = Ok,
@@ -125,6 +153,7 @@ public sealed class TurnResultEnvelope : Envelope
         AttemptDetails = AttemptDetails,
         Usage = Usage,
         ConnectionLost = ConnectionLost,
+        Steps = Steps,
     };
 }
 

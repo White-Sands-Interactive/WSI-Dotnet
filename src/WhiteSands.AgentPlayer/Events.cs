@@ -27,6 +27,36 @@ public sealed record TurnFailedEvent(
     public override string Type => "turnFailed";
 }
 
+/// <summary>The model added, updated, or completed a subgoal. The game is not called.</summary>
+public sealed record SubgoalEvent(string SessionId, string Action, JsonElement Args, string? Error = null) : AgentEvent
+{
+    public override string Type => "subgoal";
+}
+
+/// <summary>The character chose to remember a fact. Needs <c>Memory = true</c>.</summary>
+public sealed record MemoryEvent(string SessionId, string About, string Note) : AgentEvent
+{
+    public override string Type => "memory";
+}
+
+/// <summary>The character's feelings about someone changed. Needs <c>Memory = true</c>.</summary>
+public sealed record RelationshipEvent(
+    string SessionId,
+    string About,
+    int Affinity,
+    string Label,
+    int Change,
+    string Because) : AgentEvent
+{
+    public override string Type => "relationship";
+}
+
+/// <summary>The platform ended the session. <c>TurnAsync</c> now throws <see cref="SessionEndedException"/>.</summary>
+public sealed record SessionEndedEvent(string SessionId, string Error) : AgentEvent
+{
+    public override string Type => "sessionEnded";
+}
+
 public sealed record DisconnectedEvent : AgentEvent
 {
     public override string Type => "disconnected";

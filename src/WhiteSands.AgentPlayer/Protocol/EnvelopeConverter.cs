@@ -39,6 +39,7 @@ public sealed class EnvelopeConverter : JsonConverter<Envelope>
             "session_resumed" => Deserialize<SessionResumedEnvelope>(root, body),
             "resume_err" => Deserialize<ResumeErrEnvelope>(root, body),
             "error" => Deserialize<ErrorEnvelope>(root, body),
+            "observe" => Deserialize<ObserveEnvelope>(root, body),
             _ => new UnknownEnvelope(type, root.Clone()),
         };
     }

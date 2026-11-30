@@ -47,6 +47,30 @@ public sealed class AttemptRecord
     public string Error { get; }
 }
 
+/// <summary>One game action inside a turn that played more than one. Subgoal calls are not steps.</summary>
+public sealed class StepRecord
+{
+    public string Action { get; set; } = "";
+
+    public JsonElement Args { get; set; }
+
+    public JsonElement? Result { get; set; }
+
+    public string? Error { get; set; }
+}
+
+/// <summary>How a character feels about one person. <see cref="Affinity"/> runs from -100 to 100.</summary>
+public sealed class Relationship
+{
+    public string About { get; set; } = "";
+
+    public int Affinity { get; set; }
+
+    public string Label { get; set; } = "";
+
+    public string? Note { get; set; }
+}
+
 /// <summary>Outcome of one turn. The platform sends this as <c>turn_result</c>.</summary>
 public sealed class TurnReport
 {
@@ -67,4 +91,7 @@ public sealed class TurnReport
     public TokenUsage? Usage { get; set; }
 
     public bool ConnectionLost { get; set; }
+
+    /// <summary>Every game action played, when the turn played more than one.</summary>
+    public List<StepRecord>? Steps { get; set; }
 }

@@ -250,7 +250,298 @@ public class PlatformConnectionTests
         }
     }
 
+    [Fact]
+    public async Task SendsMemoryMaxActionsAndSubgoalsOnlyWhenSet()
+    {
+        _platform = await FakePlatform.StartAsync();
+        var agents = new AgentServer(new AgentServerOptions
+        {
+            PlatformKey = "pk_test",
+            PlatformUrl = _platform.Url,
+        });
+        try
+        {
+            await agents.StartAsync(new Pawn(), new StartOptions
+            {
+                PlayerId = Ada,
+                Memory = true,
+                MaxActions = 3,
+                Subgoals = false,
+                OwnInstructions = true,
+                Instructions = "Only this.",
+            });
+            var started = StartSessions().Single();
+            Assert.True(started.GetProperty("memory").GetBoolean());
+            Assert.Equal(3, started.GetProperty("maxActions").GetInt32());
+            Assert.False(started.GetProperty("subgoals").GetBoolean());
+            Assert.Equal("Only this.", started.GetProperty("instructions").GetString());
+
+            await agents.StartAsync(new Pawn(), new StartOptions
+            {
+                PlayerId = Ada,
+                MaxActions = 5,
+                Subgoals = true,
+            });
+            var plain = StartSessions().Last();
+            Assert.False(plain.TryGetProperty("memory", out _));
+            Assert.False(plain.TryGetProperty("maxActions", out _));
+            Assert.False(plain.TryGetProperty("subgoals", out _));
+            Assert.Contains("call wait first", plain.GetProperty("instructions").GetString());
+        }
+        finally
+        {
+            await agents.CloseAsync();
+            await _platform.DisposeAsync();
+            _platform = null;
+        }
+    }
+
+    [Fact]
+    public async Task ReportsRelationshipsMemoryAndObserve()
+    {
+        _platform = await FakePlatform.StartAsync(withRelationships: true);
+        var events = new List<AgentEvent>();
+        var agents = new AgentServer(new AgentServerOptions
+        {
+            PlatformKey = "pk_test",
+            PlatformUrl = _platform.Url,
+        });
+        try
+        {
+            var agent = await agents.StartAsync(new Pawn(), new StartOptions { PlayerId = Ada, Memory = true });
+            using var subscription = agent.On(events.Add);
+            Assert.Equal(10, agent.Relationships()["alex"].Affinity);
+            Assert.Equal("acquaintance", agent.Relationships()["alex"].Label);
+            Assert.Equal("met once", agent.Relationships()["alex"].Note);
+
+            await _platform.SendAsync(
+                $$"""
+                {
+                  "type": "session_event",
+                  "sessionId": "{{agent.SessionId}}",
+                  "event": "relationship",
+                  "args": { "about": "Alex", "affinity": 12, "label": "friend", "change": 2, "because": "helped" }
+                }
+                """);
+            await _platform.SendAsync(
+                $$"""
+                {
+                  "type": "session_event",
+                  "sessionId": "{{agent.SessionId}}",
+                  "event": "memory",
+                  "args": { "about": "Alex", "note": "likes tea" }
+                }
+                """);
+            await WaitFor(() => events.Any(evt => evt is MemoryEvent));
+            var feeling = Assert.IsType<RelationshipEvent>(events.Single(evt => evt is RelationshipEvent));
+            Assert.Equal("Alex", feeling.About);
+            Assert.Equal(12, feeling.Affinity);
+            Assert.Equal("friend", feeling.Label);
+            Assert.Equal(2, feeling.Change);
+            Assert.Equal("helped", feeling.Because);
+            Assert.Equal(12, agent.Relationships()["alex"].Affinity);
+            Assert.Equal("helped", agent.Relationships()["alex"].Note);
+            var memory = Assert.IsType<MemoryEvent>(events.Single(evt => evt is MemoryEvent));
+            Assert.Equal("Alex", memory.About);
+            Assert.Equal("likes tea", memory.Note);
+
+            agent.Observe("", "Alex");
+            agent.Observe("Alex said hello", "Alex");
+            await WaitFor(() => HasType("observe"));
+            var observed = _platform.Received.Single(envelope => envelope.GetProperty("type").GetString() == "observe");
+            Assert.Equal(agent.SessionId, observed.GetProperty("sessionId").GetString());
+            Assert.Equal("Alex said hello", observed.GetProperty("text").GetString());
+            Assert.Equal("Alex", observed.GetProperty("about").GetString());
+
+            var quiet = await agents.StartAsync(new Pawn(), Play());
+            var before = _platform.Received.Count(envelope => envelope.GetProperty("type").GetString() == "observe");
+            quiet.Observe("not stored");
+            await Task.Delay(50);
+            var after = _platform.Received.Count(envelope => envelope.GetProperty("type").GetString() == "observe");
+            Assert.Equal(before, after);
+        }
+        finally
+        {
+            await agents.CloseAsync();
+            await _platform.DisposeAsync();
+            _platform = null;
+        }
+    }
+
+    [Fact]
+    public async Task DeliversASubgoalWithoutFinishingTheTurnAndReturnsSteps()
+    {
+        _platform = await FakePlatform.StartAsync();
+        var events = new List<AgentEvent>();
+        var agents = new AgentServer(new AgentServerOptions
+        {
+            PlatformKey = "pk_test",
+            PlatformUrl = _platform.Url,
+            OnEvent = events.Add,
+        });
+        try
+        {
+            var agent = await agents.StartAsync(new Pawn(), Play());
+            var turn = agent.TurnAsync(new TurnOptions { Timeout = TimeSpan.FromSeconds(5) });
+            await _platform.SendAsync(
+                $$"""
+                {
+                  "type": "session_event",
+                  "sessionId": "{{agent.SessionId}}",
+                  "event": "subgoal",
+                  "action": "add_subgoal",
+                  "args": { "objective": "reach the far side", "id": "1" }
+                }
+                """);
+            await WaitFor(() => events.Any(evt => evt is SubgoalEvent));
+            Assert.False(turn.IsCompleted);
+            var subgoal = Assert.IsType<SubgoalEvent>(events.Single(evt => evt is SubgoalEvent));
+            Assert.Equal("add_subgoal", subgoal.Action);
+            Assert.Equal("1", subgoal.Args.GetProperty("id").GetString());
+            Assert.Null(subgoal.Error);
+
+            await _platform.SendAsync(
+                $$"""
+                {
+                  "type": "turn_result",
+                  "sessionId": "{{agent.SessionId}}",
+                  "ok": true,
+                  "action": "move",
+                  "args": { "dx": 1 },
+                  "result": { "x": 1 },
+                  "attempts": 1,
+                  "steps": [
+                    { "action": "move", "args": { "dx": 1 }, "result": { "x": 1 } },
+                    { "action": "chop", "args": {}, "result": { "wood": 1 }, "error": "axe slipped" }
+                  ],
+                  "usage": { "promptTokens": 4, "completionTokens": 2 }
+                }
+                """);
+            var result = await turn;
+            Assert.Equal("move", result.Action);
+            Assert.NotNull(result.Steps);
+            Assert.Equal(2, result.Steps!.Count);
+            Assert.Equal("move", result.Steps[0].Action);
+            Assert.Equal(1, result.Steps[0].Result?.GetProperty("x").GetInt32());
+            Assert.Equal("chop", result.Steps[1].Action);
+            Assert.Equal("axe slipped", result.Steps[1].Error);
+        }
+        finally
+        {
+            await agents.CloseAsync();
+            await _platform.DisposeAsync();
+            _platform = null;
+        }
+    }
+
+    [Fact]
+    public async Task FailsTheTurnInFlightAndLaterTurnsWhenThePlatformEndsTheSession()
+    {
+        _platform = await FakePlatform.StartAsync();
+        var events = new List<AgentEvent>();
+        var agents = new AgentServer(new AgentServerOptions
+        {
+            PlatformKey = "pk_test",
+            PlatformUrl = _platform.Url,
+        });
+        try
+        {
+            var agent = await agents.StartAsync(new Pawn(), Play());
+            using var subscription = agent.On(events.Add);
+            var turn = agent.TurnAsync(new TurnOptions { Timeout = TimeSpan.FromSeconds(5) });
+            await _platform.SendAsync(
+                $$"""
+                {"type":"session_stopped","sessionId":"{{agent.SessionId}}","error":"model request failed (503)"}
+                """);
+            var error = await Assert.ThrowsAsync<SessionEndedException>(() => turn);
+            Assert.Equal("The platform ended this session: model request failed (503)", error.Message);
+            var ended = Assert.IsType<SessionEndedEvent>(events.Single(evt => evt is SessionEndedEvent));
+            Assert.Equal("model request failed (503)", ended.Error);
+            Assert.Equal(0, agents.SessionCount);
+
+            var started = DateTime.UtcNow;
+            var again = await Assert.ThrowsAsync<SessionEndedException>(
+                () => agent.TurnAsync(new TurnOptions { Timeout = TimeSpan.FromSeconds(5) }));
+            Assert.Equal(error.Message, again.Message);
+            Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(1));
+
+            var next = await agents.StartAsync(new Pawn(), Play());
+            var replay = next.TurnAsync(new TurnOptions { Timeout = TimeSpan.FromSeconds(5) });
+            await _platform.SendAsync(
+                $$"""
+                {
+                  "type": "turn_result",
+                  "sessionId": "{{next.SessionId}}",
+                  "ok": true,
+                  "action": "move",
+                  "args": { "dx": 1 },
+                  "result": { "dx": 1 },
+                  "attempts": 1,
+                  "usage": { "promptTokens": 1, "completionTokens": 1 }
+                }
+                """);
+            var result = await replay;
+            Assert.Equal("move", result.Action);
+        }
+        finally
+        {
+            await agents.CloseAsync();
+            await _platform.DisposeAsync();
+            _platform = null;
+        }
+    }
+
+    [Fact]
+    public async Task EndsASessionThePlatformForgotAfterReconnectWithoutOpeningAnotherSocket()
+    {
+        _platform = await FakePlatform.StartAsync(forgetsSessions: true);
+        var events = new List<string>();
+        var agents = new AgentServer(new AgentServerOptions
+        {
+            PlatformKey = "pk_test",
+            PlatformUrl = _platform.Url,
+            OnEvent = evt => events.Add(evt.Type),
+        });
+        try
+        {
+            var agent = await agents.StartAsync(new Pawn(), Play());
+            var turn = agent.TurnAsync(new TurnOptions { Timeout = TimeSpan.FromSeconds(5) });
+            _platform.AbortFirstSocket();
+            var error = await Assert.ThrowsAsync<SessionEndedException>(() => turn);
+            Assert.Contains("Session cannot be resumed", error.Message);
+            await WaitFor(() => events.Contains("reconnected"));
+            Assert.Contains("disconnected", events);
+            Assert.Contains("sessionEnded", events);
+            await Task.Delay(600);
+            Assert.Equal(2, _platform.SocketCount);
+
+            var started = DateTime.UtcNow;
+            await Assert.ThrowsAsync<SessionEndedException>(
+                () => agent.TurnAsync(new TurnOptions { Timeout = TimeSpan.FromSeconds(5) }));
+            Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(1));
+
+            var next = await agents.StartAsync(new Pawn(), Play());
+            Assert.NotEqual(agent.SessionId, next.SessionId);
+            Assert.Equal(2, _platform.SocketCount);
+        }
+        finally
+        {
+            await agents.CloseAsync();
+            await _platform.DisposeAsync();
+            _platform = null;
+        }
+    }
+
     private static StartOptions Play() => new() { PlayerId = Ada };
+
+    private IEnumerable<JsonElement> StartSessions()
+    {
+        var platform = _platform ?? throw new InvalidOperationException("platform is not running");
+        lock (platform.Received)
+        {
+            return platform.Received.Where(envelope => envelope.GetProperty("type").GetString() == "start_session").ToArray();
+        }
+    }
 
     private bool HasType(string type)
     {
@@ -296,14 +587,25 @@ public class PlatformConnectionTests
         private readonly string? _message;
         private readonly string? _hold;
         private readonly string? _startError;
+        private readonly bool _forgetsSessions;
+        private readonly bool _withRelationships;
         private readonly Task _accept;
 
-        private FakePlatform(int port, string? code, string? message, string? hold, string? startError)
+        private FakePlatform(
+            int port,
+            string? code,
+            string? message,
+            string? hold,
+            string? startError,
+            bool forgetsSessions,
+            bool withRelationships)
         {
             _code = code;
             _message = message;
             _hold = hold;
             _startError = startError;
+            _forgetsSessions = forgetsSessions;
+            _withRelationships = withRelationships;
             Url = $"ws://127.0.0.1:{port}/";
             _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
             _listener.Start();
@@ -329,8 +631,10 @@ public class PlatformConnectionTests
             string? code = null,
             string? message = null,
             string? hold = null,
-            string? startError = null) =>
-            Task.FromResult(new FakePlatform(FreePort(), code, message, hold, startError));
+            string? startError = null,
+            bool forgetsSessions = false,
+            bool withRelationships = false) =>
+            Task.FromResult(new FakePlatform(FreePort(), code, message, hold, startError, forgetsSessions, withRelationships));
 
         public void AbortFirstSocket()
         {
@@ -511,10 +815,25 @@ public class PlatformConnectionTests
                     sessionId = message.GetProperty("sessionId").GetString(),
                     message = _startError,
                 }),
+                "start_session" when _withRelationships => JsonSerializer.Serialize(new
+                {
+                    type = "session_started",
+                    sessionId = message.GetProperty("sessionId").GetString(),
+                    relationships = new object[]
+                    {
+                        new { about = "Alex", affinity = 10, label = "acquaintance", note = "met once" },
+                    },
+                }),
                 "start_session" => JsonSerializer.Serialize(new
                 {
                     type = "session_started",
                     sessionId = message.GetProperty("sessionId").GetString(),
+                }),
+                "resume_session" when _forgetsSessions => JsonSerializer.Serialize(new
+                {
+                    type = "resume_err",
+                    sessionId = message.GetProperty("sessionId").GetString(),
+                    message = "Session cannot be resumed",
                 }),
                 "resume_session" => JsonSerializer.Serialize(new
                 {

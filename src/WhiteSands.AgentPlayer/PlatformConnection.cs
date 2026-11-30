@@ -30,6 +30,9 @@ internal sealed class PlatformConnectionHandlers
 
     public Action<Exception>? OnError { get; set; }
 
+    /// <summary>The platform refused to resume a session after a reconnect: it no longer has it.</summary>
+    public Action<string, string>? OnSessionLost { get; set; }
+
     public Func<IReadOnlyList<ResumableSession>>? Sessions { get; set; }
 }
 
@@ -404,7 +407,7 @@ internal sealed class PlatformConnection : IAsyncDisposable
                 {
                     if (envelope is ResumeErrEnvelope resumeErr)
                     {
-                        waiter.TrySetException(new ConnectionLostException(resumeErr.Message));
+                        waiter.TrySetException(new SessionEndedException(resumeErr.Message));
                         return;
                     }
 
@@ -434,6 +437,12 @@ internal sealed class PlatformConnection : IAsyncDisposable
     private void OnSocketClosed(SocketSession session)
     {
         if (Interlocked.Exchange(ref session.DidClose, 1) == 1)
+        {
+            return;
+        }
+
+        // A socket that was already replaced must not start another reconnect.
+        if (session.Hello.Task.IsCompleted && !ReferenceEquals(_ws, session.Socket))
         {
             return;
         }
@@ -535,12 +544,19 @@ internal sealed class PlatformConnection : IAsyncDisposable
             foreach (var session in sessions)
             {
                 var resumed = WaitForSessionEventAsync(session.SessionId, "resume");
-                Send(new ResumeSessionEnvelope
+                try
                 {
-                    SessionId = session.SessionId,
-                    SessionToken = session.SessionToken,
-                });
-                await resumed.ConfigureAwait(false);
+                    Send(new ResumeSessionEnvelope
+                    {
+                        SessionId = session.SessionId,
+                        SessionToken = session.SessionToken,
+                    });
+                    await resumed.ConfigureAwait(false);
+                }
+                catch (SessionEndedException ended)
+                {
+                    _handlers.OnSessionLost?.Invoke(session.SessionId, ended.Message);
+                }
             }
 
             _handlers.OnReconnect?.Invoke();
