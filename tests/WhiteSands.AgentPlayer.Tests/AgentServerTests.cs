@@ -263,14 +263,47 @@ public class AgentServerTests
         await agents.CloseAsync();
     }
 
+    [Fact]
+    public async Task PlatformMemoryLeavesDoneOffTheView()
+    {
+        var views = new List<string>();
+        var agents = new AgentServer(new AgentServerOptions
+        {
+            Inline = TestPlatform.Create(new RecordingModel(views, new[]
+            {
+                ToolCallRequest.Call("move", new { dx = 1 }),
+                ToolCallRequest.Call("move", new { dx = 1 }),
+                ToolCallRequest.Call("move", new { dx = 1 }),
+                ToolCallRequest.Call("move", new { dx = 1 }),
+            })),
+        });
+        var remembered = new TinyWorld();
+        var local = new TinyWorld();
+        var withMemory = await agents.StartAsync(remembered, new StartOptions { PlayerId = Ada, Memory = true });
+        var without = await agents.StartAsync(local, new StartOptions { PlayerId = Bea });
+        await withMemory.TurnAsync();
+        await withMemory.TurnAsync();
+        await without.TurnAsync();
+        await without.TurnAsync();
+
+        Assert.False(ViewFromPrompt(views[1]).TryGetProperty("done", out _));
+        Assert.Equal(0, ViewFromPrompt(views[2]).GetProperty("done").GetArrayLength());
+        var done = ViewFromPrompt(views[3]).GetProperty("done");
+        Assert.Equal(1, done.GetArrayLength());
+        Assert.Equal("move", done[0].GetProperty("action").GetString());
+        await agents.CloseAsync();
+    }
+
     private static StartOptions Play(string playerId) => new() { PlayerId = playerId };
 
-    private static JsonElement DoneFromPrompt(string prompt)
+    private static JsonElement DoneFromPrompt(string prompt) => ViewFromPrompt(prompt).GetProperty("done").Clone();
+
+    private static JsonElement ViewFromPrompt(string prompt)
     {
         var start = prompt.IndexOf('{');
         var end = prompt.LastIndexOf('}');
         using var document = JsonDocument.Parse(prompt.Substring(start, end - start + 1));
-        return document.RootElement.GetProperty("done").Clone();
+        return document.RootElement.Clone();
     }
 
     private sealed class TinyWorld

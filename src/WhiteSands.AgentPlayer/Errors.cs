@@ -38,6 +38,18 @@ public class TurnTimeoutException : Exception
     }
 }
 
+/// <summary>
+/// The platform ended the session. The turn in flight and every later
+/// <c>TurnAsync</c> throw this. Start a new session to keep playing the character.
+/// </summary>
+public class SessionEndedException : Exception
+{
+    public SessionEndedException(string message = "The platform ended this session")
+        : base(message)
+    {
+    }
+}
+
 /// <summary>The socket dropped and the session could not be resumed.</summary>
 public class ConnectionLostException : Exception
 {

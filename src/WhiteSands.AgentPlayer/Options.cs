@@ -7,13 +7,20 @@ namespace WhiteSands.AgentPlayer;
 
 public sealed class TurnResult
 {
-    public TurnResult(string action, JsonElement args, JsonElement result, int attempts, TokenUsage usage)
+    public TurnResult(
+        string action,
+        JsonElement args,
+        JsonElement result,
+        int attempts,
+        TokenUsage usage,
+        IReadOnlyList<StepRecord>? steps = null)
     {
         Action = action;
         Args = args;
         Result = result;
         Attempts = attempts;
         Usage = usage;
+        Steps = steps;
     }
 
     public string Action { get; }
@@ -25,6 +32,9 @@ public sealed class TurnResult
     public int Attempts { get; }
 
     public TokenUsage Usage { get; }
+
+    /// <summary>Every game action played, when the turn played more than one. Subgoal calls are not included.</summary>
+    public IReadOnlyList<StepRecord>? Steps { get; }
 }
 
 public sealed class TurnOptions
@@ -48,6 +58,16 @@ public interface IAgentHandle
 
     /// <summary>Subscribe to this session's action, retry, and failure events. Dispose to unsubscribe.</summary>
     IDisposable On(Action<AgentEvent> listener);
+
+    /// <summary>
+    /// Tell the character about something that happened, without starting a turn.
+    /// Sent only when this session was started with <see cref="StartOptions.Memory"/>.
+    /// An empty <paramref name="text"/>, a missing connection, or a session that has already ended does nothing.
+    /// </summary>
+    void Observe(string text, string? about = null);
+
+    /// <summary>How the character feels about each person it knows, keyed by lower-case name.</summary>
+    IReadOnlyDictionary<string, Relationship> Relationships();
 }
 
 public sealed class StartOptions
@@ -66,6 +86,22 @@ public sealed class StartOptions
 
     /// <summary>Extra instructions appended to the default agent prompt.</summary>
     public string? Instructions { get; set; }
+
+    /// <summary>Send only <see cref="Instructions"/>, without the default agent prompt.</summary>
+    public bool OwnInstructions { get; set; }
+
+    /// <summary>
+    /// Keep this character's memory and relationships on the platform, across sessions.
+    /// The local <c>done</c> list is left out of the view. Enables <see cref="IAgentHandle.Observe"/>
+    /// and <see cref="IAgentHandle.Relationships"/>.
+    /// </summary>
+    public bool Memory { get; set; }
+
+    /// <summary>How many game actions one turn may play, from 1 to 4. Omit for the platform default of 1.</summary>
+    public int? MaxActions { get; set; }
+
+    /// <summary>False takes the platform's subgoal tools and their prompt text away. Omit to leave them on.</summary>
+    public bool? Subgoals { get; set; }
 }
 
 /// <summary>In-process platform used by <see cref="Testing.TestPlatform"/> and local runs.</summary>

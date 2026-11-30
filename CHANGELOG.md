@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0
+
+- `StartAsync` accepts `Memory`, `MaxActions`, `Subgoals`, and `OwnInstructions`.
+- `Memory` keeps that character's memory and relationships on the platform and leaves the local `done` list out of the view. `Observe` records an event without a turn. `Relationships` reads how the character feels about people. `memory` and `relationship` events report changes.
+- `MaxActions` is how many game actions one turn may play, from 1 to 4. `TurnResult.Steps` lists them when the turn played more than one. Subgoal calls are not steps.
+- The platform owns `add_subgoal`, `update_subgoal`, and `complete_subgoal`. `Subgoals = false` takes those tools away. A `subgoal` session event is delivered to listeners. The game is not called.
+- `OwnInstructions` sends only that session's instructions, without the default agent prompt.
+- `session_stopped` with an error, or a resume the platform refuses, throws `SessionEndedException` for the turn in flight and every later `TurnAsync`, and emits `sessionEnded`. A new `StartAsync` plays the character again.
+
 ## 1.3.0
 
 - `StartAsync` requires `PlayerId`, the character UUID from the Players page. One platform key starts every character in that game. A missing or non-UUID id is rejected before the socket opens. A character this key cannot play fails `StartAsync` with the platform error.
