@@ -286,7 +286,7 @@ public class PlatformConnectionTests
             Assert.False(plain.TryGetProperty("memory", out _));
             Assert.False(plain.TryGetProperty("maxActions", out _));
             Assert.False(plain.TryGetProperty("subgoals", out _));
-            Assert.Contains("call wait first", plain.GetProperty("instructions").GetString());
+            Assert.Contains("wait and see are not tools you can call", plain.GetProperty("instructions").GetString());
         }
         finally
         {
