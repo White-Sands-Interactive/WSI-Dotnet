@@ -66,3 +66,12 @@ public sealed record ReconnectedEvent : AgentEvent
 {
     public override string Type => "reconnected";
 }
+
+/// <summary>
+/// The SDK stopped trying to reconnect. Every session has ended, and <c>TurnAsync</c> throws
+/// <see cref="ConnectionLostException"/>.
+/// </summary>
+public sealed record ConnectionLostEvent(string Error) : AgentEvent
+{
+    public override string Type => "connectionLost";
+}

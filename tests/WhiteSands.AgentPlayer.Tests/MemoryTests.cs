@@ -31,18 +31,48 @@ public class MemoryTests
     [Theory]
     [InlineData("memory")]
     [InlineData("sqlite")]
-    public void KeepsTheMostRecentActionsOnTheView(string kind)
+    public void FoldsActionsPastTheNewest50IntoOneSummary(string kind)
     {
         using var memory = Create(kind);
-        for (var i = 0; i < 55; i++)
+        for (var i = 0; i < 50; i++)
+        {
+            memory.Record("ada", "Ada", i == 1
+                ? Action("chop", new { }, false, "no axe")
+                : Action("move", new { dx = i }, true));
+        }
+
+        Assert.Equal(50, memory.Done("ada").Count);
+        for (var i = 50; i < 55; i++)
         {
             memory.Record("ada", "Ada", Action("move", new { dx = i }, true));
         }
 
-        var done = memory.Done("ada");
-        Assert.Equal(50, done.Count);
-        Assert.Equal(5, done[0].Args.GetProperty("dx").GetInt32());
-        Assert.Equal(54, done[49].Args.GetProperty("dx").GetInt32());
+        var view = ActionMemory.ViewWithDone(ProtocolJson.EmptyObject(), memory.Done("ada"));
+        var done = view.GetProperty("done").EnumerateArray().ToArray();
+        Assert.Equal(51, done.Length);
+        Assert.Equal(new[] { "summary", "lastError" }, done[0].EnumerateObject().Select(property => property.Name));
+        Assert.Equal(4, done[0].GetProperty("summary").GetProperty("move").GetInt32());
+        Assert.Equal(1, done[0].GetProperty("summary").GetProperty("chop").GetInt32());
+        Assert.Equal("no axe", done[0].GetProperty("lastError").GetString());
+        Assert.Equal(5, done[1].GetProperty("args").GetProperty("dx").GetInt32());
+        Assert.Equal(54, done[50].GetProperty("args").GetProperty("dx").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("sqlite")]
+    public void ForgetsOneSessionAndKeepsTheOthers(string kind)
+    {
+        using var memory = Create(kind);
+        for (var i = 0; i < 60; i++)
+        {
+            memory.Record("ada", "Ada", Action("move", new { }, true));
+        }
+
+        memory.Record("bea", "Bea", Action("move", new { }, true));
+        memory.Forget("ada");
+        Assert.Empty(memory.Done("ada"));
+        Assert.Single(memory.Done("bea"));
     }
 
     [Fact]

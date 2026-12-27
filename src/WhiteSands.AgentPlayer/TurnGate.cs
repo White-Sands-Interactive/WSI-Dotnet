@@ -15,6 +15,18 @@ public sealed class TurnGate
     private Task<TurnReport>? _turnTask;
     private bool _released;
 
+    /// <summary>True while a turn is being played.</summary>
+    public bool Busy
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _turnTask != null;
+            }
+        }
+    }
+
     /// <summary>Called by the wait tool. Blocks until <c>TurnAsync</c> releases this session.</summary>
     public Task WaitForTurnAsync()
     {

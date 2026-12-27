@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.0
+
+- `World` (namespace `WhiteSands.AgentPlayer.Worlds`): describe places, things and characters once. It builds each character's view and actions, carries speech, runs shared activities with players, and decides when a character gets a turn. It behaves like `World` in the other SDKs.
+- A player may supply `see` with `BindDynamic` alone, without a `See` method. A value outside a dynamic tool's `enum` is refused with the list of valid ones.
+- `AgentServerOptions.PlatformUrl` connects to another platform. Without it the SDK uses `wss://api.whitesandsint.com`, as before.
+- `handle.Subgoals()` returns the subgoals the model is working on, and `handle.IsBusy` tells whether a turn is being played.
+- `ConnectionLostEvent` is emitted when the SDK stops trying to reconnect. Every session has then ended, and `TurnAsync` throws `ConnectionLostException` at once.
+- A login the platform refuses during a reconnect now ends the connection. Turns waiting on it used to wait out their timeout.
+- A `session_stopped` the game did not ask for ends the session even when it carries no reason. It used to be ignored.
+- A socket whose resume failed is closed before the next attempt, and a resume wait ends with its socket. A leftover wait could close the next, healthy socket.
+- `MaxActions` outside 1 to 4 throws `ArgumentOutOfRangeException` before connecting. It used to be dropped silently.
+- `done` keeps the newest 50 actions and folds older ones into one first entry, `{ "summary": { "move": 12 }, "lastError": "..." }`. A session's rows are deleted when it ends. `IActionMemory` gains `Forget`, which does nothing unless you implement it. `DoneAction.Summary` is set on the folded entry.
+- `TestPlatform` plays the subgoal tools, and `TestPlatform.CreateDecisions` plays several actions in one turn. A model that throws fails that turn, not the session. `PlayerId` is optional with an inline platform.
+
 ## 1.4.0
 
 - `StartAsync` accepts `Memory`, `MaxActions`, `Subgoals`, and `OwnInstructions`.

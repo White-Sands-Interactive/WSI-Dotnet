@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -16,6 +17,8 @@ namespace WhiteSands.AgentPlayer;
 public sealed class AgentServer : IAsyncDisposable
 {
     public const string PlatformUrl = "wss://api.whitesandsint.com";
+    private const int MaxActionsPerTurn = 4;
+    private const int MaxSubgoalNotes = 5;
     private static readonly TimeSpan DefaultTurnTimeout = TimeSpan.FromSeconds(60);
 
     private readonly AgentServerOptions _options;
@@ -24,8 +27,9 @@ public sealed class AgentServer : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly IInlinePlatform? _inline;
     private readonly SynchronizationContext? _context;
-    private readonly Dictionary<string, SessionRecord> _sessions = new();
-    private readonly Dictionary<string, string> _ended = new();
+    private readonly ConcurrentDictionary<string, SessionRecord> _sessions = new();
+    /// <summary>Sessions that ended without <c>StopAsync</c>, with the error <c>TurnAsync</c> throws.</summary>
+    private readonly ConcurrentDictionary<string, Func<Exception>> _ended = new();
     private readonly List<Action<AgentEvent>> _listeners = new();
     private readonly object _listenerGate = new();
     private PlatformConnection? _connection;
@@ -77,14 +81,8 @@ public sealed class AgentServer : IAsyncDisposable
             OnEnvelope = HandleEnvelope,
             OnDisconnect = () => Emit(new DisconnectedEvent()),
             OnReconnect = () => Emit(new ReconnectedEvent()),
-            OnError = error =>
-            {
-                _logger.LogError(error.Message);
-                if (error is ConnectionLostException lost)
-                {
-                    FailInFlight(lost);
-                }
-            },
+            OnError = error => _logger.LogError(error.Message),
+            OnGiveUp = LoseConnection,
             OnSessionLost = EndSession,
             Sessions = () => _sessions.Values
                 .Select(session => new ResumableSession(session.Id, session.Token))
@@ -104,13 +102,24 @@ public sealed class AgentServer : IAsyncDisposable
 
     internal int SessionCount => _sessions.Count;
 
+    internal IReadOnlyList<string> PendingWaits => _connection?.PendingWaits ?? Array.Empty<string>();
+
     /// <summary>
     /// Reflect the player into tools, register a session, and return a handle.
     /// <c>TurnAsync</c> on that handle lets the remote model act once.
     /// </summary>
     public async Task<IAgentHandle> StartAsync(object player, StartOptions? options = null)
     {
-        var playerId = PlayerIds.Require(options?.PlayerId);
+        var playerId = _inline != null && options?.PlayerId == null
+            ? Guid.NewGuid().ToString()
+            : PlayerIds.Require(options?.PlayerId);
+        if (options?.MaxActions is < 1 or > MaxActionsPerTurn)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                $"MaxActions must be from 1 to {MaxActionsPerTurn}");
+        }
+
         await ConnectAsync().ConfigureAwait(false);
         var reflected = PlayerReflector.Reflect(player, CreateInvoker());
         var sessionId = Guid.NewGuid().ToString();
@@ -119,11 +128,12 @@ public sealed class AgentServer : IAsyncDisposable
         var name = options?.Name ?? player.GetType().Name;
         var platformMemory = options?.Memory == true;
         var memory = platformMemory ? null : ActionMemoryStore();
+        var actions = memory == null ? null : new SessionActionLog(memory, sessionId, name);
         var server = new SessionMcpServer(
             reflected,
             gate,
             $"agent-player:{name}",
-            memory == null ? null : new SessionActionLog(memory, sessionId, name));
+            actions);
         var instructions = ComposeInstructions(options);
         var listeners = new List<Action<AgentEvent>>();
         var relationships = new Dictionary<string, Relationship>(StringComparer.Ordinal);
@@ -135,7 +145,8 @@ public sealed class AgentServer : IAsyncDisposable
             server,
             listeners,
             relationships,
-            platformMemory);
+            platformMemory,
+            actions);
 
         void OnTurnResult(TurnReport result) => gate.CompleteTurn(result);
 
@@ -158,7 +169,11 @@ public sealed class AgentServer : IAsyncDisposable
                 clientTransport,
                 OnTurnResult,
                 Emit,
-                null)).ConfigureAwait(false);
+                null)
+            {
+                MaxActions = options?.MaxActions,
+                Subgoals = options?.Subgoals,
+            }).ConfigureAwait(false);
         }
         else
         {
@@ -188,7 +203,7 @@ public sealed class AgentServer : IAsyncDisposable
                         Instructions = instructions,
                         Goal = options?.Goal,
                         Memory = platformMemory ? true : null,
-                        MaxActions = WireMaxActions(options?.MaxActions),
+                        MaxActions = options?.MaxActions,
                         Subgoals = options?.Subgoals == false ? false : null,
                     });
                 }
@@ -218,7 +233,7 @@ public sealed class AgentServer : IAsyncDisposable
             }
         }
 
-        return new Handle(sessionId, this, listeners, relationships);
+        return new Handle(this, record);
     }
 
     /// <summary>Subscribe to every session plus connection events. Dispose to unsubscribe.</summary>
@@ -275,7 +290,7 @@ public sealed class AgentServer : IAsyncDisposable
     {
         if (_ended.TryGetValue(sessionId, out var ended))
         {
-            throw new SessionEndedException(ended);
+            throw ended();
         }
 
         if (!_sessions.TryGetValue(sessionId, out var session))
@@ -287,7 +302,14 @@ public sealed class AgentServer : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
             options?.CancellationToken ?? CancellationToken.None);
-        var outcome = await session.Gate.RunTurnAsync(timeout, linked.Token).ConfigureAwait(false);
+        var turn = session.Gate.RunTurnAsync(timeout, linked.Token);
+        if (_ended.TryGetValue(sessionId, out ended))
+        {
+            // The session ended on another thread between the check above and the start of this turn.
+            session.Gate.FailTurn(ended());
+        }
+
+        var outcome = await turn.ConfigureAwait(false);
         if (!outcome.Ok)
         {
             if (outcome.ConnectionLost)
@@ -309,6 +331,32 @@ public sealed class AgentServer : IAsyncDisposable
 
     private void Emit(AgentEvent evt)
     {
+        var sessionId = evt switch
+        {
+            ActionEvent action => action.SessionId,
+            RetryEvent retry => retry.SessionId,
+            TurnFailedEvent failed => failed.SessionId,
+            SubgoalEvent subgoal => subgoal.SessionId,
+            MemoryEvent memory => memory.SessionId,
+            RelationshipEvent relationship => relationship.SessionId,
+            _ => null,
+        };
+        SessionRecord? session = null;
+        if (sessionId != null)
+        {
+            _sessions.TryGetValue(sessionId, out session);
+        }
+
+        if (session != null && evt is SubgoalEvent change && string.IsNullOrEmpty(change.Error))
+        {
+            ApplySubgoal(session.Subgoals, change);
+        }
+
+        Deliver(evt, session);
+    }
+
+    private void Deliver(AgentEvent evt, SessionRecord? session)
+    {
         Action<AgentEvent>[] listeners;
         lock (_listenerGate)
         {
@@ -320,23 +368,7 @@ public sealed class AgentServer : IAsyncDisposable
             listener(evt);
         }
 
-        if (evt is DisconnectedEvent or ReconnectedEvent)
-        {
-            return;
-        }
-
-        var sessionId = evt switch
-        {
-            ActionEvent action => action.SessionId,
-            RetryEvent retry => retry.SessionId,
-            TurnFailedEvent failed => failed.SessionId,
-            SubgoalEvent subgoal => subgoal.SessionId,
-            MemoryEvent memory => memory.SessionId,
-            RelationshipEvent relationship => relationship.SessionId,
-            SessionEndedEvent ended => ended.SessionId,
-            _ => null,
-        };
-        if (sessionId == null || !_sessions.TryGetValue(sessionId, out var session))
+        if (session == null)
         {
             return;
         }
@@ -353,11 +385,46 @@ public sealed class AgentServer : IAsyncDisposable
         }
     }
 
-    private void FailInFlight(ConnectionLostException error)
+    /// <summary>Reconnecting stopped for good, so no session on this connection can go on.</summary>
+    private void LoseConnection(string reason)
     {
-        foreach (var session in _sessions.Values.ToArray())
+        var message = $"Connection to the platform was lost: {reason}";
+        foreach (var id in _sessions.Keys.ToArray())
         {
-            session.Gate.FailTurn(error);
+            DropSession(id, () => new ConnectionLostException(message));
+        }
+
+        Emit(new ConnectionLostEvent(reason));
+    }
+
+    /// <summary>Keep the handle's list in step with the platform's subgoal board.</summary>
+    private static void ApplySubgoal(List<Subgoal> subgoals, SubgoalEvent change)
+    {
+        var id = ArgString(change.Args, "id");
+        if (id.Length == 0)
+        {
+            return;
+        }
+
+        lock (subgoals)
+        {
+            var index = subgoals.FindIndex(subgoal => subgoal.Id == id);
+            switch (change.Action)
+            {
+                case "add_subgoal":
+                    subgoals.Add(new Subgoal(id, ArgString(change.Args, "objective").Trim()));
+                    return;
+                case "complete_subgoal" when index >= 0:
+                    subgoals.RemoveAt(index);
+                    return;
+                case "update_subgoal" when index >= 0:
+                    var notes = subgoals[index].Progress.Append(ArgString(change.Args, "progress").Trim()).ToArray();
+                    subgoals[index] = new Subgoal(
+                        id,
+                        subgoals[index].Objective,
+                        notes.Skip(Math.Max(0, notes.Length - MaxSubgoalNotes)).ToArray());
+                    return;
+            }
         }
     }
 
@@ -391,11 +458,8 @@ public sealed class AgentServer : IAsyncDisposable
 
                 return;
             case SessionStoppedEnvelope stopped:
-                if (!string.IsNullOrEmpty(stopped.Error))
-                {
-                    EndSession(stopped.SessionId, stopped.Error);
-                }
-
+                // StopAsync removes its session first, so a stop for one still held was not asked for.
+                EndSession(stopped.SessionId, stopped.Error);
                 return;
             case SessionStartedEnvelope:
             case SessionResumedEnvelope:
@@ -417,13 +481,13 @@ public sealed class AgentServer : IAsyncDisposable
 
     private async Task StopSessionAsync(string sessionId)
     {
-        if (!_sessions.TryGetValue(sessionId, out var session))
+        if (!_sessions.TryRemove(sessionId, out var session))
         {
             return;
         }
 
-        _sessions.Remove(sessionId);
         session.Gate.Reset();
+        session.Actions?.Forget();
 
         if (_inline != null)
         {
@@ -470,21 +534,43 @@ public sealed class AgentServer : IAsyncDisposable
     /// </summary>
     private void EndSession(string sessionId, string? reason)
     {
-        if (!_sessions.TryGetValue(sessionId, out var session))
+        var message = string.IsNullOrEmpty(reason)
+            ? "The platform ended this session"
+            : $"The platform ended this session: {reason}";
+        var session = DropSession(sessionId, () => new SessionEndedException(message));
+        if (session == null)
         {
             return;
         }
 
-        var message = string.IsNullOrEmpty(reason)
-            ? "The platform ended this session"
-            : $"The platform ended this session: {reason}";
-        _ended[sessionId] = message;
         _logger.LogWarning($"{session.Name}: {message}");
-        Emit(new SessionEndedEvent(sessionId, reason ?? ""));
-        _sessions.Remove(sessionId);
-        session.Gate.FailTurn(new SessionEndedException(message));
+        Deliver(new SessionEndedEvent(sessionId, reason ?? ""), session);
+    }
+
+    /// <summary>
+    /// Forget a session that ended on its own. The running turn and every later one throw <paramref name="error"/>.
+    /// Null when the session was already gone.
+    /// </summary>
+    private SessionRecord? DropSession(string sessionId, Func<Exception> error)
+    {
+        if (!_sessions.ContainsKey(sessionId))
+        {
+            return null;
+        }
+
+        // Set first, so a turn that no longer finds the session finds the reason.
+        _ended[sessionId] = error;
+        if (!_sessions.TryRemove(sessionId, out var session))
+        {
+            _ended.TryRemove(sessionId, out _);
+            return null;
+        }
+
+        session.Gate.FailTurn(error());
         session.Gate.Reset();
+        session.Actions?.Forget();
         _ = session.Server.CloseAsync();
+        return session;
     }
 
     private void HandleSessionEvent(SessionEventEnvelope sessionEvent)
@@ -621,8 +707,6 @@ public sealed class AgentServer : IAsyncDisposable
         }
     }
 
-    private static int? WireMaxActions(int? value) => value is >= 1 and <= 4 ? value : null;
-
     private static string ArgString(JsonElement? args, string name)
     {
         if (args is not JsonElement element ||
@@ -723,7 +807,8 @@ public sealed class AgentServer : IAsyncDisposable
             SessionMcpServer server,
             List<Action<AgentEvent>> listeners,
             Dictionary<string, Relationship> relationships,
-            bool memory)
+            bool memory,
+            SessionActionLog? actions)
         {
             Id = id;
             Token = token;
@@ -733,6 +818,7 @@ public sealed class AgentServer : IAsyncDisposable
             Listeners = listeners;
             Relationships = relationships;
             Memory = memory;
+            Actions = actions;
         }
 
         public string Id { get; }
@@ -751,6 +837,10 @@ public sealed class AgentServer : IAsyncDisposable
 
         public bool Memory { get; }
 
+        public SessionActionLog? Actions { get; }
+
+        public List<Subgoal> Subgoals { get; } = new();
+
         public IMcpTransport? Transport { get; set; }
 
         public SessionMuxTransport? Mux { get; set; }
@@ -759,22 +849,30 @@ public sealed class AgentServer : IAsyncDisposable
     private sealed class Handle : IAgentHandle
     {
         private readonly AgentServer _server;
-        private readonly List<Action<AgentEvent>> _listeners;
-        private readonly Dictionary<string, Relationship> _relationships;
+        private readonly SessionRecord _session;
 
-        public Handle(
-            string sessionId,
-            AgentServer server,
-            List<Action<AgentEvent>> listeners,
-            Dictionary<string, Relationship> relationships)
+        public Handle(AgentServer server, SessionRecord session)
         {
-            SessionId = sessionId;
             _server = server;
-            _listeners = listeners;
-            _relationships = relationships;
+            _session = session;
         }
 
-        public string SessionId { get; }
+        public string SessionId => _session.Id;
+
+        public bool IsBusy => _session.Gate.Busy;
+
+        public IReadOnlyList<Subgoal> Subgoals()
+        {
+            if (!_server._sessions.ContainsKey(SessionId))
+            {
+                return Array.Empty<Subgoal>();
+            }
+
+            lock (_session.Subgoals)
+            {
+                return _session.Subgoals.ToArray();
+            }
+        }
 
         public Task<TurnResult> TurnAsync(TurnOptions? options = null, CancellationToken cancellationToken = default) =>
             _server.TurnAsync(SessionId, options, cancellationToken);
@@ -783,20 +881,20 @@ public sealed class AgentServer : IAsyncDisposable
 
         public void Observe(string text, string? about = null) => _server.Observe(SessionId, text, about);
 
-        public IReadOnlyDictionary<string, Relationship> Relationships() => _server.Relationships(_relationships);
+        public IReadOnlyDictionary<string, Relationship> Relationships() => _server.Relationships(_session.Relationships);
 
         public IDisposable On(Action<AgentEvent> listener)
         {
-            lock (_listeners)
+            lock (_session.Listeners)
             {
-                _listeners.Add(listener);
+                _session.Listeners.Add(listener);
             }
 
             return new Subscription(() =>
             {
-                lock (_listeners)
+                lock (_session.Listeners)
                 {
-                    _listeners.Remove(listener);
+                    _session.Listeners.Remove(listener);
                 }
             });
         }

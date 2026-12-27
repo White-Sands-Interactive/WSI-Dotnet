@@ -59,6 +59,25 @@ public sealed class StepRecord
     public string? Error { get; set; }
 }
 
+/// <summary>
+/// One active subgoal the model set for this session. <see cref="Progress"/> holds its newest notes, oldest first.
+/// </summary>
+public sealed class Subgoal
+{
+    public Subgoal(string id, string objective, IReadOnlyList<string>? progress = null)
+    {
+        Id = id;
+        Objective = objective;
+        Progress = progress ?? Array.Empty<string>();
+    }
+
+    public string Id { get; }
+
+    public string Objective { get; }
+
+    public IReadOnlyList<string> Progress { get; }
+}
+
 /// <summary>How a character feels about one person. <see cref="Affinity"/> runs from -100 to 100.</summary>
 public sealed class Relationship
 {

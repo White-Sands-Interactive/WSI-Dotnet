@@ -279,7 +279,6 @@ public class PlatformConnectionTests
             await agents.StartAsync(new Pawn(), new StartOptions
             {
                 PlayerId = Ada,
-                MaxActions = 5,
                 Subgoals = true,
             });
             var plain = StartSessions().Last();
@@ -578,13 +577,13 @@ public class PlatformConnectionTests
         public object Move(int dx) => new { dx };
     }
 
-    private sealed class FakePlatform : IAsyncDisposable
+    internal sealed class FakePlatform : IAsyncDisposable
     {
         private readonly HttpListener _listener = new();
         private readonly CancellationTokenSource _stop = new();
         private readonly List<SocketHolder> _sockets = new();
-        private readonly string? _code;
-        private readonly string? _message;
+        private string? _code;
+        private string? _message;
         private readonly string? _hold;
         private readonly string? _startError;
         private readonly bool _forgetsSessions;
@@ -614,6 +613,12 @@ public class PlatformConnectionTests
 
         public string Url { get; }
 
+        /// <summary>Drop this many sockets when they ask to resume.</summary>
+        public int DropResumes;
+
+        /// <summary>Refuse every login from now on.</summary>
+        public void Refuse(string code, string message) => (_code, _message) = (code, message);
+
         public List<JsonElement> Received { get; } = new();
 
         public int SocketCount
@@ -636,12 +641,14 @@ public class PlatformConnectionTests
             bool withRelationships = false) =>
             Task.FromResult(new FakePlatform(FreePort(), code, message, hold, startError, forgetsSessions, withRelationships));
 
-        public void AbortFirstSocket()
+        public void AbortFirstSocket() => Abort(sockets => sockets.FirstOrDefault());
+
+        private void Abort(Func<List<SocketHolder>, SocketHolder?> pick)
         {
             SocketHolder? holder;
             lock (_sockets)
             {
-                holder = _sockets.Count == 0 ? null : _sockets[0];
+                holder = pick(_sockets);
             }
 
             if (holder == null)
@@ -792,6 +799,13 @@ public class PlatformConnectionTests
             var type = message.GetProperty("type").GetString();
             if (type != null && type == _hold)
             {
+                return;
+            }
+
+            if (type == "resume_session" && DropResumes > 0)
+            {
+                DropResumes -= 1;
+                Abort(sockets => sockets.Find(holder => holder.Socket == socket));
                 return;
             }
 

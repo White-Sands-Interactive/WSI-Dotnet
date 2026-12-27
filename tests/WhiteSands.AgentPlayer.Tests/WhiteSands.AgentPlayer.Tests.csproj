@@ -12,6 +12,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Update="world-fixture.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\WhiteSands.AgentPlayer\WhiteSands.AgentPlayer.csproj" />
     <ProjectReference Include="..\..\src\WhiteSands.AgentPlayer.Sqlite\WhiteSands.AgentPlayer.Sqlite.csproj" />
   </ItemGroup>

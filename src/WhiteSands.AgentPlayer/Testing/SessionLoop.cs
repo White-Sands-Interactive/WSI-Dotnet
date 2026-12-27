@@ -43,6 +43,11 @@ public static class LoopEvents
                 evt.Error ?? "action failed");
         }
 
+        if (evt.Event == "subgoal")
+        {
+            return new SubgoalEvent(sessionId, evt.Action ?? "", evt.Args ?? ProtocolJson.EmptyObject(), evt.Error);
+        }
+
         return new TurnFailedEvent(sessionId, evt.Error ?? "turn failed", evt.Action, evt.Args);
     }
 }
@@ -88,15 +93,23 @@ public sealed class SessionLoopOptions
     public Action<TurnReport> OnTurnResult { get; }
 
     public Action<LoopEvent>? OnEvent { get; }
+
+    /// <summary>How many game actions one turn may play. 1 when null.</summary>
+    public int? MaxActions { get; set; }
+
+    /// <summary>False takes the subgoal tools away.</summary>
+    public bool? Subgoals { get; set; }
 }
 
 /// <summary>
 /// Per-session MCP client loop:
-/// wait, read the view, ask the model, one action, retry once on error, report the turn.
+/// wait, read the view, ask the model, play its actions, retry once on error, report the turn.
+/// Subgoal calls are applied here and are not a move.
 /// </summary>
 public sealed class SessionLoop
 {
     private readonly SessionLoopOptions _options;
+    private readonly SubgoalBoard _board = new();
     private McpClient? _client;
     private bool _stopped;
     private Task? _run;
@@ -182,130 +195,229 @@ public sealed class SessionLoop
         }
 
         var listed = await _client.ListToolsAsync().ConfigureAwait(false);
-        var tools = listed.Select(tool => new ModelTool(tool.Name, tool.Description, tool.InputSchema)).ToArray();
-        var actionTools = tools.Where(tool => tool.Name != "wait" && tool.Name != "see").ToArray();
+        var actionTools = listed
+            .Where(tool => IsMove(tool.Name))
+            .Select(tool => new ModelTool(tool.Name, tool.Description, tool.InputSchema))
+            .ToArray();
 
         while (!_stopped)
         {
-            var waitResult = await CallToolAsync("wait", ProtocolJson.EmptyObject()).ConfigureAwait(false);
+            var view = await CallToolAsync("wait", ProtocolJson.EmptyObject()).ConfigureAwait(false);
             if (_stopped)
             {
                 break;
             }
 
-            if (waitResult.IsError)
+            if (view.IsError)
             {
-                _options.OnTurnResult(new TurnReport { Ok = false, Error = waitResult.Text, Attempts = 0 });
+                _options.OnTurnResult(new TurnReport { Ok = false, Error = view.Text, Attempts = 0 });
                 continue;
             }
 
             var usage = new Usage();
-            var attemptDetails = new List<AttemptRecord>();
-            var messages = new List<ModelMessage>
+            var attempts = new List<AttemptRecord>();
+            TurnReport report;
+            try
             {
-                new UserModelMessage(
-                    $"It is your turn. Current view:\n{waitResult.Text}\nCall exactly one action tool."),
-            };
-
-            var action = await DecideAsync(actionTools, messages, usage).ConfigureAwait(false);
-            ToolPayload? result = null;
-            string firstError;
-            if (action.Name == "wait" || action.Name == "see")
-            {
-                firstError = $"{action.Name} is not an action";
+                report = await PlayTurnAsync(actionTools, view.Text, usage, attempts).ConfigureAwait(false);
             }
-            else
+            catch (ModelRequestException ex)
             {
-                Emit(new LoopEvent("action", action.Name, action.Arguments));
-                result = await CallToolAsync(action.Name, action.Arguments).ConfigureAwait(false);
-                if (!result.IsError)
-                {
-                    _options.OnTurnResult(new TurnReport
-                    {
-                        Ok = true,
-                        Action = action.Name,
-                        Args = action.Arguments,
-                        Result = result.Json,
-                        Attempts = 1,
-                        Usage = usage.ToUsage(),
-                    });
-                    continue;
-                }
-
-                firstError = ToolErrorMessage(result);
+                _options.Logger.LogWarning($"session {_options.SessionId}: {ex.Message}");
+                report = Failed(ex.Message, attempts, usage);
             }
 
-            attemptDetails.Add(new AttemptRecord(action.Name, action.Arguments, firstError));
-            _options.Logger.LogWarning(
-                $"session {_options.SessionId} action {action.Name} failed: {firstError}; retrying once");
-            Emit(new LoopEvent("retry", action.Name, action.Arguments, firstError));
-
-            messages.Add(new AssistantModelMessage($"Called {action.Name}({action.Arguments.GetRawText()})"));
-            messages.Add(new ToolModelMessage(action.Name, result?.Text ?? firstError, true));
-            messages.Add(new UserModelMessage(string.Join("\n", new[]
-            {
-                $"Action {action.Name} failed: {firstError}",
-                "Retry once with a different legal action (or different arguments).",
-                "Do not repeat the same failing call. Do not call wait or see.",
-                $"Current view was:\n{waitResult.Text}",
-            })));
-
-            var retry = await DecideAsync(actionTools, messages, usage).ConfigureAwait(false);
-            if (retry.Name == "wait" || retry.Name == "see")
-            {
-                var error = $"Retry returned {retry.Name} instead of an action (after: {firstError})";
-                Emit(new LoopEvent("turnFailed", error: error));
-                _options.OnTurnResult(new TurnReport
-                {
-                    Ok = false,
-                    Error = error,
-                    Attempts = 1,
-                    AttemptDetails = attemptDetails,
-                    Usage = usage.ToUsage(),
-                });
-                continue;
-            }
-
-            Emit(new LoopEvent("action", retry.Name, retry.Arguments));
-            result = await CallToolAsync(retry.Name, retry.Arguments).ConfigureAwait(false);
-            if (!result.IsError)
-            {
-                _options.OnTurnResult(new TurnReport
-                {
-                    Ok = true,
-                    Action = retry.Name,
-                    Args = retry.Arguments,
-                    Result = result.Json,
-                    Attempts = 2,
-                    Usage = usage.ToUsage(),
-                });
-                continue;
-            }
-
-            var secondError = ToolErrorMessage(result);
-            attemptDetails.Add(new AttemptRecord(retry.Name, retry.Arguments, secondError));
-            _options.Logger.LogWarning($"session {_options.SessionId} retry {retry.Name} failed: {secondError}");
-            Emit(new LoopEvent("turnFailed", retry.Name, retry.Arguments, secondError));
-            _options.OnTurnResult(new TurnReport
-            {
-                Ok = false,
-                Error = secondError,
-                Attempts = 2,
-                AttemptDetails = attemptDetails,
-                Usage = usage.ToUsage(),
-            });
+            _options.OnTurnResult(report);
         }
     }
 
-    private async Task<ToolCallRequest> DecideAsync(
-        IReadOnlyList<ModelTool> tools,
+    /// <summary>One turn: subgoal calls are free, and the first action gets one retry.</summary>
+    private async Task<TurnReport> PlayTurnAsync(
+        IReadOnlyList<ModelTool> actionTools,
+        string view,
+        Usage usage,
+        List<AttemptRecord> attempts)
+    {
+        _board.BeginTurn();
+        var messages = new List<ModelMessage> { new UserModelMessage(TurnPrompt(view)) };
+        while (true)
+        {
+            var moves = new List<ToolCallRequest>();
+            foreach (var call in await DecideAsync(actionTools, messages, usage).ConfigureAwait(false))
+            {
+                if (SubgoalsOn && SubgoalBoard.IsSubgoalTool(call.Name) && _board.Open)
+                {
+                    UseSubgoal(call, messages);
+                }
+                else
+                {
+                    moves.Add(call);
+                }
+            }
+
+            if (moves.Count == 0)
+            {
+                continue;
+            }
+
+            var first = moves[0];
+            var (error, result) = await PlayAsync(first).ConfigureAwait(false);
+            if (error == null)
+            {
+                var steps = new List<StepRecord> { Step(first, result, null) };
+                // A later action that fails ends the turn. The ones before it stand.
+                foreach (var call in moves.Skip(1).Take(MaxActions - 1))
+                {
+                    var (stepError, stepResult) = await PlayAsync(call).ConfigureAwait(false);
+                    steps.Add(Step(call, stepResult, stepError));
+                    if (stepError != null)
+                    {
+                        break;
+                    }
+                }
+
+                return new TurnReport
+                {
+                    Ok = true,
+                    Action = first.Name,
+                    Args = first.Arguments,
+                    Result = result?.Json,
+                    Attempts = attempts.Count + 1,
+                    Usage = usage.ToUsage(),
+                    Steps = steps.Count > 1 ? steps : null,
+                };
+            }
+
+            if (attempts.Count > 0 && !IsMove(first.Name))
+            {
+                var message = $"Retry returned {first.Name} instead of an action (after: {attempts[0].Error})";
+                Emit(new LoopEvent("turnFailed", error: message));
+                return Failed(message, attempts, usage);
+            }
+
+            attempts.Add(new AttemptRecord(first.Name, first.Arguments, error));
+            if (attempts.Count > 1)
+            {
+                _options.Logger.LogWarning($"session {_options.SessionId} retry {first.Name} failed: {error}");
+                Emit(new LoopEvent("turnFailed", first.Name, first.Arguments, error));
+                return Failed(error, attempts, usage);
+            }
+
+            _options.Logger.LogWarning(
+                $"session {_options.SessionId} action {first.Name} failed: {error}; retrying once");
+            Emit(new LoopEvent("retry", first.Name, first.Arguments, error));
+            messages.Add(Called(first));
+            messages.Add(new ToolModelMessage(first.Name, result?.Text ?? error, true));
+            messages.Add(new UserModelMessage(string.Join("\n", new[]
+            {
+                $"Action {first.Name} failed: {error}",
+                "Retry once with a different legal action (or different arguments).",
+                "Do not repeat the same failing call. Do not call wait or see.",
+                $"Current view was:\n{view}",
+            })));
+        }
+    }
+
+    private bool SubgoalsOn => _options.Subgoals != false;
+
+    private int MaxActions => _options.MaxActions ?? 1;
+
+    /// <summary>wait and see are how the loop reads state, and subgoal calls are bookkeeping. Neither is a move.</summary>
+    private bool IsMove(string name) =>
+        name is not ("wait" or "see") && !(SubgoalsOn && SubgoalBoard.IsSubgoalTool(name));
+
+    private async Task<(string? Error, ToolPayload? Result)> PlayAsync(ToolCallRequest call)
+    {
+        if (call.Name is "wait" or "see")
+        {
+            return ($"{call.Name} is not an action", null);
+        }
+
+        if (!IsMove(call.Name))
+        {
+            return ("subgoal tools are closed for this turn", null);
+        }
+
+        Emit(new LoopEvent("action", call.Name, call.Arguments));
+        var result = await CallToolAsync(call.Name, call.Arguments).ConfigureAwait(false);
+        return (result.IsError ? ToolErrorMessage(result) : null, result);
+    }
+
+    private void UseSubgoal(ToolCallRequest call, List<ModelMessage> messages)
+    {
+        var outcome = _board.Apply(call.Name, call.Arguments);
+        var args = call.Arguments;
+        if (outcome.Id != null)
+        {
+            var copy = args.EnumerateObject().ToDictionary(property => property.Name, property => property.Value);
+            copy["id"] = ProtocolJson.ToElement(outcome.Id);
+            args = ProtocolJson.ToElement(copy);
+        }
+
+        Emit(new LoopEvent("subgoal", call.Name, args, outcome.Error));
+        messages.Add(Called(call));
+        messages.Add(new ToolModelMessage(
+            call.Name,
+            $"{outcome.Text}\n\n{_board.ListText()}",
+            outcome.Error != null));
+        if (!_board.Open)
+        {
+            messages.Add(new UserModelMessage(
+                "Subgoal tools are closed for this turn. Call exactly one game action. Do not call wait or see."));
+        }
+    }
+
+    private string TurnPrompt(string view) => SubgoalsOn
+        ? string.Join("\n", new[]
+        {
+            "It is your turn. Current view:",
+            view,
+            "",
+            _board.ListText(),
+            "",
+            "You may call add_subgoal, update_subgoal, or complete_subgoal. Those are not a move.",
+            "Otherwise call exactly one action tool.",
+        })
+        : $"It is your turn. Current view:\n{view}\nCall exactly one action tool.";
+
+    private static TurnReport Failed(string error, List<AttemptRecord> attempts, Usage usage) => new()
+    {
+        Ok = false,
+        Error = error,
+        Attempts = attempts.Count,
+        AttemptDetails = attempts,
+        Usage = usage.ToUsage(),
+    };
+
+    private static StepRecord Step(ToolCallRequest call, ToolPayload? result, string? error) => new()
+    {
+        Action = call.Name,
+        Args = call.Arguments,
+        Result = result?.Json,
+        Error = error,
+    };
+
+    private static AssistantModelMessage Called(ToolCallRequest call) =>
+        new($"Called {call.Name}({call.Arguments.GetRawText()})");
+
+    private async Task<IReadOnlyList<ToolCallRequest>> DecideAsync(
+        IReadOnlyList<ModelTool> actionTools,
         IReadOnlyList<ModelMessage> messages,
         Usage usage)
     {
-        var decision = await _options.Model.DecideAsync(new ModelRequest(
-            ComposeInstructions(_options.Instructions, _options.Goal),
-            tools,
-            messages)).ConfigureAwait(false);
+        ModelDecision decision;
+        try
+        {
+            decision = await _options.Model.DecideAsync(new ModelRequest(
+                Instructions(),
+                SubgoalsOn ? actionTools.Concat(_board.Tools()).ToArray() : actionTools,
+                messages)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            throw new ModelRequestException($"model request failed: {ex.Message}", ex);
+        }
+
         usage.PromptTokens += decision.Usage.PromptTokens;
         usage.CompletionTokens += decision.Usage.CompletionTokens;
         var total = decision.Usage.PromptTokens + decision.Usage.CompletionTokens;
@@ -314,19 +426,31 @@ public sealed class SessionLoop
             await _options.OnUsage(total).ConfigureAwait(false);
         }
 
-        return decision.ToolCall;
+        return decision.ToolCalls;
     }
 
     private void Emit(LoopEvent evt) => _options.OnEvent?.Invoke(evt);
 
-    private static string ComposeInstructions(string instructions, string? goal)
+    private string Instructions()
     {
-        if (string.IsNullOrEmpty(goal))
+        var parts = new List<string> { _options.Instructions };
+        if (!string.IsNullOrEmpty(_options.Goal))
         {
-            return instructions;
+            parts.Add($"Your goal: {_options.Goal}");
         }
 
-        return $"{instructions}\n\nYour goal: {goal}";
+        if (SubgoalsOn)
+        {
+            parts.Add(SubgoalBoard.Instructions);
+        }
+
+        if (MaxActions > 1)
+        {
+            parts.Add(
+                $"You may call up to {MaxActions} action tools in one reply. They run in the order you call them, so you can speak and then act.");
+        }
+
+        return string.Join("\n\n", parts.Where(part => part.Length > 0));
     }
 
     private static string ToolErrorMessage(ToolPayload result)
@@ -340,6 +464,15 @@ public sealed class SessionLoop
         }
 
         return result.Text;
+    }
+
+    /// <summary>The model could not answer. This turn fails and the next one asks it again.</summary>
+    private sealed class ModelRequestException : Exception
+    {
+        public ModelRequestException(string message, Exception inner)
+            : base(message, inner)
+        {
+        }
     }
 
     private sealed class Usage
