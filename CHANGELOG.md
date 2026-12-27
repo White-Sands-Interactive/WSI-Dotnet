@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
 - `World` (namespace `WhiteSands.AgentPlayer.Worlds`): describe places, things and characters once. It builds each character's view and actions, carries speech, runs shared activities with players, and decides when a character gets a turn. It behaves like `World` in the other SDKs.
 - A player may supply `see` with `BindDynamic` alone, without a `See` method. A value outside a dynamic tool's `enum` is refused with the list of valid ones.
