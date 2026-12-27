@@ -19,15 +19,12 @@ public static class PlayerReflector
         }
 
         var methods = CollectMethods(player.GetType());
-        if (!methods.TryGetValue("see", out var seeMethod))
-        {
-            throw new InvalidOperationException("Player must implement a public see() method");
-        }
-
         RejectHiddenDeclarations(player.GetType(), methods);
 
         var description = player.GetType().GetCustomAttribute<AgentPlayerAttribute>(inherit: true)?.Description;
-        var see = BuildTool(player, seeMethod, "see", ProtocolConstants.SeeDescription, invoker);
+        var see = methods.TryGetValue("see", out var seeMethod)
+            ? BuildTool(player, seeMethod, "see", ProtocolConstants.SeeDescription, invoker)
+            : null;
         var actions = new List<PlayerTool>();
         foreach (var pair in methods.OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
@@ -41,7 +38,8 @@ public static class PlayerReflector
             actions.Add(BuildTool(player, pair.Value, pair.Key, actionDescription, invoker));
         }
 
-        see = ApplyDynamic(player, invoker, see, actions);
+        see = ApplyDynamic(player, invoker, see, actions)
+            ?? throw new InvalidOperationException("Player must implement a public see() method");
 
         var waitSchema = ProtocolJson.Parse("""{"type":"object","properties":{}}""");
         var wait = new ToolDescriptor("wait", ProtocolConstants.WaitDescription, waitSchema);
@@ -158,10 +156,10 @@ public static class PlayerReflector
         return new PlayerTool(name, description, names, descriptor, Invoke);
     }
 
-    private static PlayerTool ApplyDynamic(
+    private static PlayerTool? ApplyDynamic(
         object player,
         PlayerInvoker? invoker,
-        PlayerTool see,
+        PlayerTool? see,
         List<PlayerTool> actions)
     {
         foreach (var binding in DynamicToolRegistry.List(player))
@@ -269,7 +267,7 @@ public static class PlayerReflector
         }
     }
 
-    private static async Task<object?> Unwrap(object? result)
+    internal static async Task<object?> Unwrap(object? result)
     {
         switch (result)
         {

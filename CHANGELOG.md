@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `World` (namespace `WhiteSands.AgentPlayer.Worlds`): describe places, things and characters once. It builds each character's view and actions, carries speech, runs shared activities with players, and decides when a character gets a turn. It behaves like `World` in the other SDKs.
+- A player may supply `see` with `BindDynamic` alone, without a `See` method. A value outside a dynamic tool's `enum` is refused with the list of valid ones.
 - `AgentServerOptions.PlatformUrl` connects to another platform. Without it the SDK uses `wss://api.whitesandsint.com`, as before.
 - `handle.Subgoals()` returns the subgoals the model is working on, and `handle.IsBusy` tells whether a turn is being played.
 - `ConnectionLostEvent` is emitted when the SDK stops trying to reconnect. Every session has then ended, and `TurnAsync` throws `ConnectionLostException` at once.

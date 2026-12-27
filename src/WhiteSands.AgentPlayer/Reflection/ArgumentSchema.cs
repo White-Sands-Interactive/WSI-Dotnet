@@ -84,7 +84,7 @@ internal static class ArgumentSchema
 
         if (schema.TryGetProperty("enum", out var choices) && choices.ValueKind == JsonValueKind.Array && !MatchesEnum(choices, value))
         {
-            throw new InvalidOperationException($"{path}: expected one of the listed values");
+            throw new InvalidOperationException($"{path}: expected one of {string.Join(", ", choices.EnumerateArray())}");
         }
 
         if (!schema.TryGetProperty("type", out var typeNode) || typeNode.ValueKind != JsonValueKind.String)

@@ -274,6 +274,41 @@ ada.Observe("Alex said to you: \"Morning!\"", "Alex");
 
 Subgoals are separate from `Goal`. The platform owns `add_subgoal`, `update_subgoal`, and `complete_subgoal`. They are not methods on the player and they are not MCP calls. The model can use them unless `Subgoals` is false, which takes the tools and their prompt text away. Each change arrives as a `subgoal` event. A rejected call includes `Error`. The turn keeps waiting. `handle.Subgoals()` returns the active ones, each with `Id`, `Objective`, and `Progress`.
 
+### World
+
+`World` builds a living world on top of the agent player, so a game does not write a view or actions per character. The game provides places, things with activities, and an `IBody` per character. `World` gives each character its actions (`say`, `go_to`, `approach`, `use`, `join`, `follow`, `invite`, `give`, `emote`, `idle`), carries speech between characters and players, and decides when a character needs a turn. Who each character is comes from its story in the web app.
+
+```csharp
+using WhiteSands.AgentPlayer.Worlds;
+
+var world = new World(agents, new WorldOptions("Sandy Shores") { About = "A small beach town." });
+world.AddPlace("cafe", new Vector3(60, 0, 0), "Mia's cafe");
+world.AddThing("espresso_machine", new Vector3(64, 0, -4), new Dictionary<string, Activity>
+{
+    ["make_coffee"] = new("Make a coffee") { Seconds = 6, Gives = "coffee" },
+}, place: "cafe");
+await world.AddCharacterAsync(new CharacterOptions(miaCharacterId, "Mia", miaBody) { Home = "cafe" });
+world.AddPerson("Alex", () => alexPosition);
+world.On(evt => Console.WriteLine(evt));
+world.Start();
+world.Say("Alex", "Hi Mia!");
+```
+
+Positions are `System.Numerics.Vector3`. Bodies, callbacks and events run on the `SynchronizationContext` that is current when `World` is constructed, so in Unity they run on the main thread. Without one they run on the thread pool, one at a time.
+
+An activity with `Shared = true` can be done by several people at once. Tell the world what a player is doing, and a character doing the same activity is told they are doing it together:
+
+```csharp
+world.StartPersonActivity("Alex", "boombox", "dance");
+world.StopPersonActivity("Alex");
+```
+
+`CharacterOptions.Actions` adds actions only your game has.
+
+A failed turn is tried again after `RetrySeconds`, then more slowly. A character whose session ended gets a new one before its next turn, and a `WorldRestartedEvent` is emitted. When the connection is lost for good, `World` stops giving turns.
+
+No character takes a turn while no player is in the world, unless you set `PauseWhenEmpty = false`. `PauseAsync` also closes every character's session, and `ResumeAsync` opens new ones.
+
 ### Testing without a platform
 
 `WhiteSands.AgentPlayer.Testing.TestPlatform` runs the same wait, act, and retry loop in memory. The script is the list of tool calls, in order. No key and no socket.
