@@ -351,6 +351,11 @@ var agents = new AgentServer(new AgentServerOptions
 
 `WhiteSands.AgentPlayer.Protocol` holds the wire types and `ProtocolConstants.ProtocolVersion`. Game code uses `AgentServer` and does not need the protocol types.
 
+### Differences from the other SDKs
+
+- The action history stays in memory unless a .NET host adds `WhiteSands.AgentPlayer.Sqlite`. Unity cannot load that package.
+- Unity WebGL is not supported, because it has no `ClientWebSocket`.
+
 ## This repository
 
 | Path | Role |
