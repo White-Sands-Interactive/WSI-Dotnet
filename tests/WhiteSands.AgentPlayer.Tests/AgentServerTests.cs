@@ -130,7 +130,8 @@ public class AgentServerTests
         Assert.Equal("3F6C2D1E-8B7A-4C5D-9E0F-1A2B3C4D5E6F", playerId);
         Assert.Equal("Collect wood", goal);
         Assert.Contains("Stay calm.", instructions);
-        Assert.Contains("call wait first", instructions);
+        Assert.Contains("wait and see are not tools you can call", instructions);
+        Assert.DoesNotContain("call wait first", instructions);
         Assert.Contains("done list", instructions);
         await agents.CloseAsync();
     }
