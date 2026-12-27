@@ -206,7 +206,12 @@ public class AgentServerTests
         var missing = await Assert.ThrowsAsync<InvalidOperationException>(
             () => agents.StartAsync(new TinyWorld(), new StartOptions { PlayerId = "  " }));
         Assert.Contains("playerId is required", missing.Message);
-        var omitted = await Assert.ThrowsAsync<InvalidOperationException>(() => agents.StartAsync(new TinyWorld()));
+        await using var online = new AgentServer(new AgentServerOptions
+        {
+            PlatformKey = "pk_test",
+            PlatformUrl = "ws://127.0.0.1:1",
+        });
+        var omitted = await Assert.ThrowsAsync<InvalidOperationException>(() => online.StartAsync(new TinyWorld()));
         Assert.Contains("playerId is required", omitted.Message);
         var bad = await Assert.ThrowsAsync<InvalidOperationException>(
             () => agents.StartAsync(new TinyWorld(), new StartOptions { PlayerId = "ada" }));

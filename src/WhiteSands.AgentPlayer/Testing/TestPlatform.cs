@@ -3,13 +3,20 @@ using WhiteSands.AgentPlayer.Mcp;
 namespace WhiteSands.AgentPlayer.Testing;
 
 /// <summary>
-/// In-process platform that replays a script of tool calls.
+/// In-process platform that replays a script of tool calls, or asks your own model.
 /// Same session loop as production; no network and no platform key.
 /// </summary>
 public static class TestPlatform
 {
     public static IInlinePlatform Create(IReadOnlyList<ToolCallRequest> script) =>
         Create(new ScriptedModel(script));
+
+    /// <summary>
+    /// One list of calls per model decision. A list with several game actions plays them in one turn,
+    /// up to <see cref="StartOptions.MaxActions"/>.
+    /// </summary>
+    public static IInlinePlatform CreateDecisions(params IReadOnlyList<ToolCallRequest>[] decisions) =>
+        Create(new ScriptedModel(decisions));
 
     public static IInlinePlatform Create(IModelClient model) => new Platform(model);
 
@@ -34,7 +41,11 @@ public static class TestPlatform
                 request.Goal,
                 request.Logger,
                 request.OnUsage,
-                evt => request.OnEvent?.Invoke(LoopEvents.ToAgentEvent(request.SessionId, evt))));
+                evt => request.OnEvent?.Invoke(LoopEvents.ToAgentEvent(request.SessionId, evt)))
+            {
+                MaxActions = request.MaxActions,
+                Subgoals = request.Subgoals,
+            });
             _loops[request.SessionId] = loop;
             await loop.StartAsync(cancellationToken).ConfigureAwait(false);
         }

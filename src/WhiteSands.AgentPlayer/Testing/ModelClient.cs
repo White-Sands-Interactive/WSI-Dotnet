@@ -66,10 +66,22 @@ public sealed class ModelDecision
     public ModelDecision(ToolCallRequest toolCall, TokenUsage usage)
     {
         ToolCall = toolCall;
+        ToolCalls = new[] { toolCall };
         Usage = usage;
     }
 
+    /// <summary>Several calls in one reply. A turn plays up to <c>MaxActions</c> of them.</summary>
+    public ModelDecision(IReadOnlyList<ToolCallRequest> toolCalls, TokenUsage usage)
+    {
+        ToolCalls = toolCalls.Count == 0 ? new[] { ToolCallRequest.Call("wait") } : toolCalls;
+        ToolCall = ToolCalls[0];
+        Usage = usage;
+    }
+
+    /// <summary>The first call.</summary>
     public ToolCallRequest ToolCall { get; }
+
+    public IReadOnlyList<ToolCallRequest> ToolCalls { get; }
 
     public TokenUsage Usage { get; }
 }
@@ -92,7 +104,7 @@ public sealed class ModelRequest
 
 public interface IModelClient
 {
-    /// <summary>Ask the model to choose exactly one tool call.</summary>
+    /// <summary>Ask the model for its next tool call. Throwing fails the turn, not the session.</summary>
     Task<ModelDecision> DecideAsync(ModelRequest request, CancellationToken cancellationToken = default);
 }
 
@@ -102,26 +114,32 @@ public interface IModelClient
 /// </summary>
 public sealed class ScriptedModel : IModelClient
 {
-    private readonly IReadOnlyList<ToolCallRequest> _script;
+    private readonly IReadOnlyList<IReadOnlyList<ToolCallRequest>> _script;
     private readonly object _gate = new();
     private int _index;
 
     public ScriptedModel(IReadOnlyList<ToolCallRequest> script)
+        : this(script.Select(call => new[] { call }).ToArray())
     {
-        _script = script;
+    }
+
+    /// <summary>One list of calls per model decision.</summary>
+    public ScriptedModel(IReadOnlyList<ToolCallRequest>[] decisions)
+    {
+        _script = decisions;
     }
 
     public Task<ModelDecision> DecideAsync(ModelRequest request, CancellationToken cancellationToken = default)
     {
-        ToolCallRequest call;
+        IReadOnlyList<ToolCallRequest> calls;
         lock (_gate)
         {
-            call = _index < _script.Count
+            calls = _index < _script.Count
                 ? _script[_index]
-                : ToolCallRequest.Call("wait");
+                : Array.Empty<ToolCallRequest>();
             _index += 1;
         }
 
-        return Task.FromResult(new ModelDecision(call, new TokenUsage(1, 1)));
+        return Task.FromResult(new ModelDecision(calls, new TokenUsage(1, 1)));
     }
 }

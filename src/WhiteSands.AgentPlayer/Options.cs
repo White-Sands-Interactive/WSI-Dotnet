@@ -68,6 +68,12 @@ public interface IAgentHandle
 
     /// <summary>How the character feels about each person it knows, keyed by lower-case name.</summary>
     IReadOnlyDictionary<string, Relationship> Relationships();
+
+    /// <summary>The subgoals the model is working on in this session.</summary>
+    IReadOnlyList<Subgoal> Subgoals() => Array.Empty<Subgoal>();
+
+    /// <summary>True while a turn is being played.</summary>
+    bool IsBusy => false;
 }
 
 public sealed class StartOptions
@@ -75,6 +81,7 @@ public sealed class StartOptions
     /// <summary>
     /// Character to play. Copy the id from the Players page.
     /// The platform key belongs to the game; this id selects the character.
+    /// Required, except with an <see cref="AgentServerOptions.Inline"/> platform.
     /// </summary>
     public string? PlayerId { get; set; }
 
@@ -97,7 +104,8 @@ public sealed class StartOptions
     /// </summary>
     public bool Memory { get; set; }
 
-    /// <summary>How many game actions one turn may play, from 1 to 4. Omit for the platform default of 1.</summary>
+    /// <summary>How many game actions one turn may play, from 1 to 4. Omit for the platform default of 1.
+    /// Anything else throws before connecting.</summary>
     public int? MaxActions { get; set; }
 
     /// <summary>False takes the platform's subgoal tools and their prompt text away. Omit to leave them on.</summary>
@@ -167,6 +175,12 @@ public sealed class StartSessionRequest
     public Action<AgentEvent>? OnEvent { get; }
 
     public Func<int, Task>? OnUsage { get; }
+
+    /// <summary>How many game actions one turn may play. 1 when null.</summary>
+    public int? MaxActions { get; set; }
+
+    /// <summary>False takes the subgoal tools away.</summary>
+    public bool? Subgoals { get; set; }
 }
 
 public sealed class AgentServerOptions
@@ -178,8 +192,8 @@ public sealed class AgentServerOptions
     /// </summary>
     public string? PlatformKey { get; set; }
 
-    /// <summary>Test hook. Game code always uses <see cref="AgentServer.PlatformUrl"/>.</summary>
-    internal string? PlatformUrl { get; set; }
+    /// <summary>WebSocket URL of the platform. Defaults to <see cref="AgentServer.PlatformUrl"/>.</summary>
+    public string? PlatformUrl { get; set; }
 
     /// <summary>Skip the outbound WebSocket and run against this in-process platform.</summary>
     public IInlinePlatform? Inline { get; set; }

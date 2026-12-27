@@ -274,6 +274,7 @@ public sealed class SessionActionLog
     private readonly IActionMemory _memory;
     private readonly string _sessionId;
     private readonly string _character;
+    private volatile bool _forgotten;
 
     public SessionActionLog(IActionMemory memory, string sessionId, string character)
     {
@@ -282,7 +283,21 @@ public sealed class SessionActionLog
         _character = character;
     }
 
-    public void Record(DoneAction entry) => _memory.Record(_sessionId, _character, entry);
+    public void Record(DoneAction entry)
+    {
+        // An action can finish after its session ended and its history was deleted.
+        if (!_forgotten)
+        {
+            _memory.Record(_sessionId, _character, entry);
+        }
+    }
+
+    /// <summary>Delete this session's history and stop recording.</summary>
+    public void Forget()
+    {
+        _forgotten = true;
+        _memory.Forget(_sessionId);
+    }
 
     public IReadOnlyList<DoneAction> Done() => _memory.Done(_sessionId);
 }

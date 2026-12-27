@@ -21,7 +21,7 @@ dotnet add package WhiteSands.AgentPlayer
 
 That package is the SDK. It targets `net8.0` and `netstandard2.1` (Unity 2021.2 or newer). `ClientWebSocket` works in Unity standalone and mobile players. It does not work in WebGL.
 
-`WhiteSands.AgentPlayer.Sqlite` is a separate package and is not part of the SDK. Unity cannot load the native SQLite library it ships, so a Unity game should stay on the core package. The in-memory log is what the model reads during play: each session sees only its own calls, and a new `StartAsync` starts empty. The SQLite package exists for a .NET server or console host that wants the same `.wsi/agent-memory.sqlite` file the Node SDK writes, so the rows are still there after the process restarts.
+`WhiteSands.AgentPlayer.Sqlite` is a separate package and is not part of the SDK. Unity cannot load the native SQLite library it ships, so a Unity game should stay on the core package. The in-memory log is what the model reads during play: each session sees only its own calls, and a new `StartAsync` starts empty. The SQLite package exists for a .NET server or console host that wants the same `.wsi/agent-memory.sqlite` file the Node SDK writes, so a running session's rows are on disk instead of in memory.
 
 Unity strips reflected methods unless you preserve them. Keep the player class, or add a `link.xml` that preserves your player assembly.
 
@@ -33,7 +33,7 @@ Set the platform key, then start one agent per character. The key belongs to the
 export WSI_PLATFORM_KEY=pk_...
 ```
 
-The SDK connects to `wss://api.whitesandsint.com`. That address is part of the library.
+The SDK connects to `wss://api.whitesandsint.com`. To use another platform, set `AgentServerOptions.PlatformUrl` in code. The address is not read from the environment.
 
 ```csharp
 await using var agents = new AgentServer();
@@ -144,7 +144,7 @@ Do not block the main thread on `TurnAsync(...).GetAwaiter().GetResult()`. The t
 
 ### Turns
 
-`TurnAsync` does not choose the action. It unblocks that session's `wait`. The platform reads `See`, calls one game action, and reports back. Set `MaxActions` from 1 to 4 to let one turn play that many game actions. `Steps` lists every game action when the turn played more than one. The first step is the action `TurnResult` already reports. A later action that fails ends the turn, the earlier steps stand, and the turn is still successful. Subgoal calls are not steps.
+`TurnAsync` does not choose the action. It unblocks that session's `wait`. The platform reads `See`, calls one game action, and reports back. Set `MaxActions` from 1 to 4 to let one turn play that many game actions. Anything else throws before connecting. `Steps` lists every game action when the turn played more than one. The first step is the action `TurnResult` already reports. A later action that fails ends the turn, the earlier steps stand, and the turn is still successful. Subgoal calls are not steps.
 
 ```csharp
 var result = await ada.TurnAsync(
@@ -161,7 +161,7 @@ var result = await ada.TurnAsync(
 | `Usage` | `PromptTokens` and `CompletionTokens` for that turn |
 | `Steps` | Every game action in the turn, when it played more than one |
 
-The default timeout is 60 seconds. Pass a `CancellationToken` to abort the wait. `handle.StopAsync()` ends that session. `agents.CloseAsync()`, also run by `await using`, stops every session on the server. The platform process keeps running.
+The default timeout is 60 seconds. Pass a `CancellationToken` to abort the wait. `handle.StopAsync()` ends that session. `agents.CloseAsync()`, also run by `await using`, stops every session on the server. The platform process keeps running. `handle.IsBusy` is true while a turn is being played.
 
 `agents.Interrupt()` closes the platform socket from any thread. Sessions stay registered. `StartAsync` waiting on the handshake or on `session_started` returns because the connection closed. `TurnAsync` waiting for a turn result stays waiting. `CloseAsync` is still what stops sessions. An inline server has no socket, so `Interrupt` does nothing there.
 
@@ -175,9 +175,9 @@ The default timeout is 60 seconds. Pass a `CancellationToken` to abort the wait.
 | `TurnFailedException` | The action and the retry both failed. `Attempts` lists both calls |
 | `TurnTimeoutException` | The platform did not finish within the timeout |
 | `SessionEndedException` | The platform ended the session, or refused to resume it. The turn in flight and every later `TurnAsync` throw this. Start a new session to keep playing |
-| `ConnectionLostException` | The socket dropped and the session could not be resumed |
+| `ConnectionLostException` | The SDK stopped trying to reconnect. Every session has ended |
 
-The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds. A `session_stopped` that carries an error means the platform ended the session on its own. A `resume_err` means the platform no longer has that session. Both fail the turn in flight with `SessionEndedException`, emit `sessionEnded`, and make every later `TurnAsync` on that handle throw the same exception. The connection stays up after a refused resume, and other sessions still resume. A `session_stopped` without an error is the acknowledgement for `StopAsync`. `CloseAsync` still stops sessions the game asked to stop.
+The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds. A `session_stopped` the game did not ask for means the platform ended the session on its own. A `resume_err` means the platform no longer has that session. Both fail the turn in flight with `SessionEndedException`, emit `sessionEnded`, and make every later `TurnAsync` on that handle throw the same exception. The connection stays up after a refused resume, and other sessions still resume. After 8 failed attempts, or a login the platform refuses, the SDK stops trying: every session ends, `ConnectionLostEvent` is emitted, and `TurnAsync` throws `ConnectionLostException`. `CloseAsync` still stops sessions the game asked to stop.
 
 ```csharp
 try
@@ -228,11 +228,11 @@ using var stop = ada.On(evt =>
 });
 ```
 
-Connection events are `DisconnectedEvent` and `ReconnectedEvent`. Those have no session id. `SessionEndedEvent` means the platform ended that session. `SubgoalEvent` means the model added, updated, or completed a subgoal. The game is not called. `MemoryEvent` and `RelationshipEvent` arrive when the session was started with `Memory`.
+Connection events are `DisconnectedEvent`, `ReconnectedEvent`, and `ConnectionLostEvent`. Those have no session id and arrive on `agents.On` only. `SessionEndedEvent` means the platform ended that session. `SubgoalEvent` means the model added, updated, or completed a subgoal. The game is not called. `MemoryEvent` and `RelationshipEvent` arrive when the session was started with `Memory`.
 
 ### Action history
 
-Every `StartAsync` records that character's calls. The next `See` view includes `done`, oldest first, up to the last 50 calls for that session:
+Every `StartAsync` records that character's calls. The next `See` view includes `done`, oldest first, with the last 50 calls for that session:
 
 ```json
 {
@@ -244,7 +244,7 @@ Every `StartAsync` records that character's calls. The next `See` view includes 
 }
 ```
 
-A refused call is `{ "ok": false, "error": "..." }`. A new `StartAsync` has an empty `done` list. The core package stores this in memory for the life of the `AgentServer`. Two characters on one server share that log and see only their own rows. The name on each row is the `Name` passed to `StartAsync`, or the class name. `DisableMemory = true` turns the log off. The view then has no `done` field. `StartOptions.Memory` also leaves `done` off that session's view, because the platform keeps the character's memory instead. Other sessions on the same server still use the local log. Unity stays on this in-memory log. WebGL remains unsupported.
+A refused call is `{ "ok": false, "error": "..." }`. Calls older than the last 50 are folded into one first entry that counts them, `{ "summary": { "move": 12 }, "lastError": "..." }`. A new `StartAsync` has an empty `done` list, and a session's rows are deleted when it ends. The core package stores this in memory. Two characters on one server share that log and see only their own rows. The name on each row is the `Name` passed to `StartAsync`, or the class name. `DisableMemory = true` turns the log off. The view then has no `done` field. `StartOptions.Memory` also leaves `done` off that session's view, because the platform keeps the character's memory instead. Other sessions on the same server still use the local log. Unity stays on this in-memory log. WebGL remains unsupported.
 
 A .NET host that is not a Unity player can persist the same rows with the separate `WhiteSands.AgentPlayer.Sqlite` package. The file is created on the first `StartAsync`. Deleting it is safe. The default path is `.wsi/agent-memory.sqlite`.
 
@@ -272,7 +272,7 @@ ada.Observe("Alex said to you: \"Morning!\"", "Alex");
 
 ### Subgoals
 
-Subgoals are separate from `Goal`. The platform owns `add_subgoal`, `update_subgoal`, and `complete_subgoal`. They are not methods on the player and they are not MCP calls. The model can use them unless `Subgoals` is false, which takes the tools and their prompt text away. Each change arrives as a `subgoal` event. A rejected call includes `Error`. The turn keeps waiting.
+Subgoals are separate from `Goal`. The platform owns `add_subgoal`, `update_subgoal`, and `complete_subgoal`. They are not methods on the player and they are not MCP calls. The model can use them unless `Subgoals` is false, which takes the tools and their prompt text away. Each change arrives as a `subgoal` event. A rejected call includes `Error`. The turn keeps waiting. `handle.Subgoals()` returns the active ones, each with `Id`, `Objective`, and `Progress`.
 
 ### Testing without a platform
 
@@ -288,6 +288,8 @@ var agents = new AgentServer(new AgentServerOptions
     }),
 });
 ```
+
+`TestPlatform.CreateDecisions` takes one list of calls per model decision, so a list with several game actions plays them in one turn, up to `MaxActions`. The subgoal tools work in a script too, and are not a move. Pass an `IModelClient` to `TestPlatform.Create` to choose actions in code. `PlayerId` is optional here.
 
 ### Where each piece runs
 

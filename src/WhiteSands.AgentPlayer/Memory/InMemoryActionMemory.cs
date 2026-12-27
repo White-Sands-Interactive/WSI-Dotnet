@@ -7,13 +7,22 @@ namespace WhiteSands.AgentPlayer.Memory;
 public sealed class InMemoryActionMemory : IActionMemory
 {
     private readonly object _gate = new();
-    private readonly List<Entry> _entries = new();
+    private readonly Dictionary<string, Log> _sessions = new();
 
     public void Record(string sessionId, string character, DoneAction entry)
     {
         lock (_gate)
         {
-            _entries.Add(new Entry(sessionId, character, entry));
+            if (!_sessions.TryGetValue(sessionId, out var log))
+            {
+                _sessions[sessionId] = log = new Log();
+            }
+
+            log.Recent.Enqueue(entry);
+            while (log.Recent.Count > ActionMemory.MaxDone)
+            {
+                log.Older = DoneAction.Fold(log.Older, log.Recent.Dequeue());
+            }
         }
     }
 
@@ -21,21 +30,27 @@ public sealed class InMemoryActionMemory : IActionMemory
     {
         lock (_gate)
         {
-            var matches = new List<DoneAction>();
-            for (var i = 0; i < _entries.Count; i++)
+            if (!_sessions.TryGetValue(sessionId, out var log))
             {
-                if (_entries[i].SessionId == sessionId)
-                {
-                    matches.Add(_entries[i].Action);
-                }
+                return Array.Empty<DoneAction>();
             }
 
-            if (matches.Count <= ActionMemory.MaxDone)
+            var done = new List<DoneAction>();
+            if (log.Older != null)
             {
-                return matches;
+                done.Add(log.Older);
             }
 
-            return matches.GetRange(matches.Count - ActionMemory.MaxDone, ActionMemory.MaxDone);
+            done.AddRange(log.Recent);
+            return done;
+        }
+    }
+
+    public void Forget(string sessionId)
+    {
+        lock (_gate)
+        {
+            _sessions.Remove(sessionId);
         }
     }
 
@@ -43,19 +58,10 @@ public sealed class InMemoryActionMemory : IActionMemory
     {
     }
 
-    private sealed class Entry
+    private sealed class Log
     {
-        public Entry(string sessionId, string character, DoneAction action)
-        {
-            SessionId = sessionId;
-            Character = character;
-            Action = action;
-        }
+        public Queue<DoneAction> Recent { get; } = new();
 
-        public string SessionId { get; }
-
-        public string Character { get; }
-
-        public DoneAction Action { get; }
+        public DoneAction? Older { get; set; }
     }
 }

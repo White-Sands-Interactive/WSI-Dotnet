@@ -30,6 +30,9 @@ internal sealed class PlatformConnectionHandlers
 
     public Action<Exception>? OnError { get; set; }
 
+    /// <summary>Reconnecting stopped for good: out of attempts, or the platform refused the login.</summary>
+    public Action<string>? OnGiveUp { get; set; }
+
     /// <summary>The platform refused to resume a session after a reconnect: it no longer has it.</summary>
     public Action<string, string>? OnSessionLost { get; set; }
 
@@ -85,6 +88,17 @@ internal sealed class PlatformConnection : IAsyncDisposable
         {
             var ws = _ws;
             return ws != null && ws.State == WebSocketState.Open;
+        }
+    }
+
+    internal IReadOnlyList<string> PendingWaits
+    {
+        get
+        {
+            lock (_pending)
+            {
+                return _pending.Keys.ToArray();
+            }
         }
     }
 
@@ -174,7 +188,7 @@ internal sealed class PlatformConnection : IAsyncDisposable
     {
         Interlocked.Exchange(ref _interrupted, 1);
         StopHeartbeat();
-        FailStartWaiters();
+        FailWaiters(new InvalidOperationException("platform connection closed"), ":start");
         var session = _socketSession;
         if (session != null && !session.Hello.Task.IsCompleted)
         {
@@ -338,6 +352,12 @@ internal sealed class PlatformConnection : IAsyncDisposable
 
     private void HandleMessage(SocketSession session, string text)
     {
+        // A replaced socket has nothing more to say.
+        if (session.Hello.Task.IsCompleted && !ReferenceEquals(_ws, session.Socket))
+        {
+            return;
+        }
+
         Envelope envelope;
         try
         {
@@ -448,9 +468,15 @@ internal sealed class PlatformConnection : IAsyncDisposable
         }
 
         StopHeartbeat();
-        if (_ws == session.Socket)
+        bool reconnecting;
+        lock (_state)
         {
-            _ws = null;
+            if (_ws == session.Socket)
+            {
+                _ws = null;
+            }
+
+            reconnecting = _reconnecting;
         }
 
         if (Volatile.Read(ref _interrupted) == 1)
@@ -460,7 +486,7 @@ internal sealed class PlatformConnection : IAsyncDisposable
                 session.Hello.TrySetException(new InvalidOperationException("platform connection closed before hello"));
             }
 
-            FailStartWaiters();
+            FailWaiters(new InvalidOperationException("platform connection closed"), ":start");
             return;
         }
 
@@ -475,12 +501,20 @@ internal sealed class PlatformConnection : IAsyncDisposable
             return;
         }
 
+        FailWaiters(new InvalidOperationException("platform connection closed"), ":resume");
+        // A failed attempt to reconnect is not another disconnect. That attempt schedules the next one.
+        if (reconnecting)
+        {
+            return;
+        }
+
         _handlers.OnDisconnect?.Invoke();
         ScheduleReconnect();
     }
 
     private void ScheduleReconnect()
     {
+        ConnectionLostException lost;
         lock (_state)
         {
             if (_closed || _reconnecting || Volatile.Read(ref _interrupted) == 1)
@@ -491,20 +525,29 @@ internal sealed class PlatformConnection : IAsyncDisposable
             if (_reconnectAttempt >= MaxReconnectAttempts)
             {
                 _closed = true;
-                var error = new ConnectionLostException("Could not reconnect to the platform");
-                _handlers.OnError?.Invoke(error);
-                FailWaiters(error);
+                lost = new ConnectionLostException("Could not reconnect to the platform");
+            }
+            else
+            {
+                var delay = (int)Math.Min(
+                    ProtocolConstants.SessionResumeGrace.TotalMilliseconds,
+                    250 * Math.Pow(2, _reconnectAttempt));
+                _reconnectAttempt += 1;
+                _reconnecting = true;
+                _logger.LogWarning($"platform connection dropped; retrying in {delay}ms");
+                _ = ReconnectAfterAsync(delay);
                 return;
             }
-
-            var delay = (int)Math.Min(
-                ProtocolConstants.SessionResumeGrace.TotalMilliseconds,
-                250 * Math.Pow(2, _reconnectAttempt));
-            _reconnectAttempt += 1;
-            _reconnecting = true;
-            _logger.LogWarning($"platform connection dropped; retrying in {delay}ms");
-            _ = ReconnectAfterAsync(delay);
         }
+
+        GiveUp(lost);
+    }
+
+    private void GiveUp(Exception error)
+    {
+        _handlers.OnError?.Invoke(error);
+        _handlers.OnGiveUp?.Invoke(error.Message);
+        FailWaiters(error);
     }
 
     private async Task ReconnectAfterAsync(int delay)
@@ -535,11 +578,18 @@ internal sealed class PlatformConnection : IAsyncDisposable
             return;
         }
 
+        ClientWebSocket? ws = null;
         try
         {
             await OpenSocketAsync().ConfigureAwait(false);
-            _reconnectAttempt = 0;
-            _reconnecting = false;
+            lock (_state)
+            {
+                // The socket can drop between hello and here. This attempt then has to schedule the next one.
+                ws = _ws ?? throw new InvalidOperationException("platform connection closed");
+                _reconnectAttempt = 0;
+                _reconnecting = false;
+            }
+
             var sessions = _handlers.Sessions?.Invoke() ?? Array.Empty<ResumableSession>();
             foreach (var session in sessions)
             {
@@ -563,19 +613,36 @@ internal sealed class PlatformConnection : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _reconnecting = false;
+            ClientWebSocket? stale;
+            lock (_state)
+            {
+                if (ws != null && _ws != ws)
+                {
+                    // This attempt's socket dropped after hello, and closing it already scheduled the next one.
+                    return;
+                }
+
+                stale = _ws;
+                _ws = null;
+                _reconnecting = false;
+            }
+
+            // A refused login closes the connection too, so look for it before the closed check.
+            if (ex is PlatformAuthException or ProtocolVersionException)
+            {
+                _closed = true;
+                GiveUp(ex);
+                return;
+            }
+
             if (_closed)
             {
                 return;
             }
 
-            if (ex is PlatformAuthException or ProtocolVersionException)
-            {
-                _closed = true;
-                _handlers.OnError?.Invoke(ex);
-                FailWaiters(ex);
-                return;
-            }
+            // Drop the socket this attempt opened before trying again.
+            StopHeartbeat();
+            stale?.Abort();
 
             ScheduleReconnect();
         }
@@ -678,37 +745,17 @@ internal sealed class PlatformConnection : IAsyncDisposable
         await session.Hello.Task.ConfigureAwait(false);
     }
 
-    private void FailStartWaiters()
+    /// <summary>Fail every wait whose key ends in <paramref name="kind"/>. An empty kind is all of them.</summary>
+    private void FailWaiters(Exception error, string kind = "")
     {
         List<Waiter> waiters = new();
         lock (_pending)
         {
-            foreach (var pair in _pending.ToList())
+            foreach (var pair in _pending.Where(pair => pair.Key.EndsWith(kind, StringComparison.Ordinal)).ToList())
             {
-                if (!pair.Key.EndsWith(":start", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
                 waiters.Add(pair.Value);
                 _pending.Remove(pair.Key);
             }
-        }
-
-        foreach (var waiter in waiters)
-        {
-            waiter.Timeout.Dispose();
-            waiter.Source.TrySetException(new InvalidOperationException("platform connection closed"));
-        }
-    }
-
-    private void FailWaiters(Exception error)
-    {
-        List<Waiter> waiters;
-        lock (_pending)
-        {
-            waiters = _pending.Values.ToList();
-            _pending.Clear();
         }
 
         foreach (var waiter in waiters)
